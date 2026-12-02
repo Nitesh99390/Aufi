@@ -409,10 +409,10 @@ object ContentExtractor {
     fun inferNextChapterUrl(currentUrl: String?): String? {
         if (currentUrl.isNullOrBlank()) return null
         val patterns = listOf(
-            Regex("(?i)(chapter[-_/])(\d+)"),
-            Regex("(?i)(ch[-_/])(\d+)"),
-            Regex("(?i)(/c)(\d+)(?=[/?#]|$)"),
-            Regex("(?i)(/)(\d+)(?=[/?#]|$)")
+            Regex("(?i)(chapter[-_/])(\\d+)"),
+            Regex("(?i)(ch[-_/])(\\d+)"),
+            Regex("(?i)(/c)(\\d+)(?=[/?#]|$)"),
+            Regex("(?i)(/)(\\d+)(?=[/?#]|$)")
         )
         for (rx in patterns) {
             val matches = rx.findAll(currentUrl).toList()
