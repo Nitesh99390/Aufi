@@ -66,42 +66,69 @@ object ContentExtractor {
                 clone.querySelectorAll(removeSelectors).forEach(function(el) { el.remove(); });
 
                 var preferredSelectors = [
-                    '.chapter-body',
-                    '.chapter-content',
-                    '#chapter-content',
-                    '.reading-content',
-                    '.entry-content',
-                    '.novel-content',
-                    '.text-left',
-                    'article',
-                    'main',
-                    '.content'
+                    '.chapter-body', '.chapter-content', '#chapter-content', '#chapter',
+                    '.reading-content', '.entry-content', '.novel-content', '.chr-c',
+                    '#chr-content', '.txt', '#txt', '.text-left', 'article', 'main', '.content', '#content'
                 ];
                 var container = null;
+                var bestScore = 0;
                 for (var s = 0; s < preferredSelectors.length; s++) {
-                    var cand = clone.querySelector(preferredSelectors[s]);
-                    if (cand && (cand.innerText || '').trim().length > 200) {
-                        container = cand;
-                        break;
+                    var cands = clone.querySelectorAll(preferredSelectors[s]);
+                    for (var k = 0; k < cands.length; k++) {
+                        var cand = cands[k];
+                        var txtLen = (cand.innerText || '').trim().length;
+                        var pCount = cand.querySelectorAll('p').length;
+                        var score = txtLen + pCount * 80;
+                        if (txtLen > 200 && score > bestScore) {
+                            bestScore = score;
+                            container = cand;
+                        }
+                    }
+                }
+                // Universal Readability fallback: pick highest text-density div/section on any unknown website
+                if (!container) {
+                    var divs = clone.querySelectorAll('div, section');
+                    for (var d = 0; d < divs.length; d++) {
+                        var el = divs[d];
+                        var tLen = (el.innerText || '').trim().length;
+                        if (tLen < 300) continue;
+                        var linkLen = 0;
+                        el.querySelectorAll('a').forEach(function(a) { linkLen += (a.innerText || '').length; });
+                        if (linkLen > tLen * 0.35) continue;
+                        var sc = tLen - linkLen * 2 + el.querySelectorAll('p').length * 60;
+                        if (sc > bestScore) {
+                            bestScore = sc;
+                            container = el;
+                        }
                     }
                 }
                 if (!container) container = clone;
 
                 var heading = '';
-                var hEl = container.querySelector('h1, h2, .chapter-title');
+                var hEl = container.querySelector('h1, h2, .chapter-title') || document.querySelector('h1, .chapter-title');
                 if (hEl) heading = (hEl.innerText || '').replace(/\s+/g, ' ').trim();
 
+                // Zero-missing-line extraction: preserve every paragraph & <br>-separated line in DOM order
                 var blocks = [];
-                var nodes = container.querySelectorAll('p');
-                nodes.forEach(function(n) {
-                    var t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (t.length >= 2) blocks.push(t);
-                });
-
-                if (blocks.length < 4) {
-                    var fallback = (container.innerText || container.textContent || '').split(/\n+/);
-                    blocks = fallback.map(function(s) { return s.replace(/\s+/g, ' ').trim(); })
-                        .filter(function(s) { return s.length > 15; });
+                var pNodes = container.querySelectorAll('p');
+                if (pNodes.length >= 4) {
+                    pNodes.forEach(function(n) {
+                        var htmlWithNl = (n.innerHTML || '').replace(/<br\s*\/?>/gi, '\n');
+                        var tmp = document.createElement('div');
+                        tmp.innerHTML = htmlWithNl;
+                        var parts = (tmp.innerText || tmp.textContent || '').split(/\n+/);
+                        parts.forEach(function(pt) {
+                            var clean = pt.replace(/\s+/g, ' ').trim();
+                            if (clean.length >= 2) blocks.push(clean);
+                        });
+                    });
+                }
+                // If site puts text in <div>/<br> instead of <p>, capture every single line cleanly!
+                var rawLines = (container.innerText || container.textContent || '').split(/\n+/)
+                    .map(function(s) { return s.replace(/\s+/g, ' ').trim(); })
+                    .filter(function(s) { return s.length >= 2; });
+                if (blocks.join(' ').length < rawLines.join(' ').length * 0.65) {
+                    blocks = rawLines;
                 }
 
                 // Find Next / Prev chapter links
@@ -141,7 +168,8 @@ object ContentExtractor {
             val obj = JSONObject(unescaped)
             val title = cleanTitle(obj.optString("title", "Web Chapter"))
             val text = obj.optString("text", "")
-            val nextUrl = obj.optString("nextUrl", "").ifBlank { null }
+            val rawNext = obj.optString("nextUrl", "").ifBlank { null }
+            val nextUrl = rawNext ?: inferNextChapterUrl(currentUrl)
             val prevUrl = obj.optString("prevUrl", "").ifBlank { null }
             val sentences = cleanAndSplitParagraphs(text)
             if (sentences.isEmpty()) null
@@ -376,6 +404,27 @@ object ContentExtractor {
         var t = raw.replace(Regex("\\s+"), " ").trim()
         t = t.replace(Regex("(?i)\\s*[-|•]\\s*(wtr-lab|novelfire|novelbin|royal road).*$"), "").trim()
         return t.ifBlank { "Untitled Chapter" }
+    }
+
+    fun inferNextChapterUrl(currentUrl: String?): String? {
+        if (currentUrl.isNullOrBlank()) return null
+        val patterns = listOf(
+            Regex("(?i)(chapter[-_/])(\d+)"),
+            Regex("(?i)(ch[-_/])(\d+)"),
+            Regex("(?i)(/c)(\d+)(?=[/?#]|$)"),
+            Regex("(?i)(/)(\d+)(?=[/?#]|$)")
+        )
+        for (rx in patterns) {
+            val matches = rx.findAll(currentUrl).toList()
+            val last = matches.lastOrNull() ?: continue
+            val prefix = last.groupValues[1]
+            val num = last.groupValues[2].toIntOrNull() ?: continue
+            if (num in 0..50_000) {
+                val replaced = prefix + (num + 1).toString()
+                return currentUrl.substring(0, last.range.first) + replaced + currentUrl.substring(last.range.last + 1)
+            }
+        }
+        return null
     }
 
     fun extractHost(url: String?): String {

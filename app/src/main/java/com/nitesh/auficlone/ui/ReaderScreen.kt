@@ -112,7 +112,10 @@ fun AufiReaderScreen(
     onToggleAutoAdvance: (Boolean) -> Unit,
     onToggleAutoPlay: (Boolean) -> Unit,
     onViewWebPage: (String) -> Unit,
-    onLoadNextWebChapter: (String) -> Unit
+    onLoadNextWebChapter: (String) -> Unit,
+    onExportEpub: () -> Unit,
+    onToggleContinuousExtract: () -> Unit,
+    isExportingEpub: Boolean
 ) {
     val activeChapter = chapters.getOrNull(activeChapterIdx) ?: return
     val colors = colorsFor(themeMode)
@@ -217,7 +220,7 @@ fun AufiReaderScreen(
             if (isTranslating || isPreloading || chapters.size > 1) {
                 val pillText = when {
                     isTranslating -> "Translating to ${NovelTranslator.labelFor(translateLang)}..."
-                    isPreloading -> "Preloading next chapters (${chapters.size} ready)..."
+                    isPreloading -> "Extracting book live (${chapters.size} chapters ready)..."
                     else -> "✓ ${chapters.size} chapters ready • Line ${currentSentenceIdx + 1}/${displayedSentences.size.coerceAtLeast(1)}"
                 }
                 Box(
@@ -465,6 +468,19 @@ fun AufiReaderScreen(
                     colors = SliderDefaults.colors(thumbColor = AufiOrange, activeTrackColor = AufiOrange)
                 )
 
+                val pitch by ttsManager.pitch.collectAsState()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Voice Pitch", color = colors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text("${"%.2f".format(pitch)}x", color = AufiOrange, fontWeight = FontWeight.Bold)
+                }
+                Slider(
+                    value = pitch,
+                    onValueChange = { ttsManager.setPitch(it) },
+                    valueRange = 0.85f..1.20f,
+                    colors = SliderDefaults.colors(thumbColor = AufiOrange, activeTrackColor = AufiOrange)
+                )
+
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // Quick Action Row: Voice | Translate | Sleep Timer | Chapters
@@ -588,13 +604,49 @@ fun AufiReaderScreen(
                     .heightIn(max = 480.dp)
                     .padding(horizontal = 16.dp)
             ) {
-                Text("Chapter List", color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                Text(
-                    text = "Loaded ${chapters.size} chapter(s) • $bookTitle",
-                    color = colors.textMuted,
-                    fontSize = 12.5.sp,
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Chapter List", color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                        Text(
+                            text = if (isPreloading) "Extracting live: ${chapters.size} chapters ready…" else "Loaded ${chapters.size} chapter(s)",
+                            color = if (isPreloading) AufiOrange else colors.textMuted,
+                            fontSize = 12.5.sp
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onToggleContinuousExtract,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (isPreloading) Color(0xFF3B181E) else colors.cardBg,
+                            contentColor = if (isPreloading) Color(0xFFFCA5A5) else AufiOrange
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(if (isPreloading) "Pause" else "Load More", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        showChapterSheet = false
+                        onExportEpub()
+                    },
+                    enabled = !isExportingEpub,
+                    colors = ButtonDefaults.buttonColors(containerColor = AufiOrangeDeep),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .height(44.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isExportingEpub) "Building EPUB..." else "Save Book as EPUB (${chapters.size} ch)",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    )
+                }
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)

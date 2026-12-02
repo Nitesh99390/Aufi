@@ -1,6 +1,10 @@
 package com.nitesh.auficlone.tts
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +21,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     private val appCtx = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: AudioFocusRequest? = null
     private var tts: TextToSpeech? = null
     private var isReady = false
     private var sentences: List<String> = emptyList()
@@ -35,6 +41,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     private val _speechRate = MutableStateFlow(LibraryStore.getSpeechRate(appCtx))
     val speechRate: StateFlow<Float> = _speechRate
+
+    private val _pitch = MutableStateFlow(1.0f)
+    val pitch: StateFlow<Float> = _pitch
 
     private val _wordRange = MutableStateFlow<IntRange?>(null)
     val wordRange: StateFlow<IntRange?> = _wordRange
@@ -68,7 +77,12 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     init {
         AudioPlaybackService.activeManager = this
-        tts = TextToSpeech(appCtx, this)
+        // Explicitly prefer Google Speech Services (highest natural neural voice quality!)
+        tts = try {
+            TextToSpeech(appCtx, this, "com.google.android.tts")
+        } catch (_: Throwable) {
+            TextToSpeech(appCtx, this)
+        }
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NovelxplinAufi::TtsWakeLock").apply {
             setReferenceCounted(false)
@@ -76,53 +90,77 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            isReady = true
-            applyLanguageAndSavedVoice(currentLangCode)
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    _wordRange.value = null
+        if (status != TextToSpeech.SUCCESS) {
+            // Fallback to default device engine if Google TTS package isn't installed
+            if (tts != null) {
+                try { tts?.shutdown() } catch (_: Throwable) {}
+                tts = TextToSpeech(appCtx) { st ->
+                    if (st == TextToSpeech.SUCCESS) finishEngineSetup()
                 }
+            }
+            return
+        }
+        finishEngineSetup()
+    }
 
-                override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                    if (utteranceId == "preview") return
-                    if (end > start && start >= 0) {
-                        _wordRange.value = start until end
+    private fun finishEngineSetup() {
+        isReady = true
+        // Use high-fidelity MEDIA + SPEECH audio channel (crisp studio clarity, never tinny voice-call channel!)
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            tts?.setAudioAttributes(attrs)
+        } catch (_: Throwable) {}
+
+        applyLanguageAndSavedVoice(currentLangCode)
+
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                _wordRange.value = null
+            }
+
+            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                if (utteranceId == "preview") return
+                if (end > start && start >= 0) {
+                    _wordRange.value = start until end
+                }
+            }
+
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId == "preview") return
+                val doneIdx = utteranceId?.toIntOrNull() ?: return
+                if (!_isPlaying.value) return
+                _wordRange.value = null
+                val next = doneIdx + 1
+                if (next < sentences.size) {
+                    _currentIndex.value = next
+                    onProgressSaved?.invoke(next, sentences.size)
+                    speakCurrent()
+                } else {
+                    if (sleepAfterChapter) {
+                        sleepAfterChapter = false
+                        _sleepLabel.value = null
+                        pause()
+                        return
                     }
-                }
-
-                override fun onDone(utteranceId: String?) {
-                    if (utteranceId == "preview") return
-                    val doneIdx = utteranceId?.toIntOrNull() ?: return
-                    if (!_isPlaying.value) return
-                    _wordRange.value = null
-                    val next = doneIdx + 1
-                    if (next < sentences.size) {
-                        _currentIndex.value = next
-                        onProgressSaved?.invoke(next, sentences.size)
-                        speakCurrent()
-                    } else {
-                        if (sleepAfterChapter) {
-                            sleepAfterChapter = false
-                            _sleepLabel.value = null
-                            pause()
-                            return
-                        }
-                        _isPlaying.value = false
-                        releaseWakeLock()
-                        mainHandler.post { onChapterComplete?.invoke() }
-                    }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    if (utteranceId == "preview") return
-                    _wordRange.value = null
                     _isPlaying.value = false
                     releaseWakeLock()
+                    abandonAudioFocus()
+                    mainHandler.post { onChapterComplete?.invoke() }
                 }
-            })
-        }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                if (utteranceId == "preview") return
+                _wordRange.value = null
+                _isPlaying.value = false
+                releaseWakeLock()
+                abandonAudioFocus()
+            }
+        })
     }
 
     fun setLanguageForCode(langCode: String) {
@@ -133,6 +171,22 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
+    private fun voiceQualityScore(v: Voice): Int {
+        val n = v.name.lowercase(Locale.ROOT)
+        var score = v.quality // 100..500
+        // Penalize legacy robotic "*-language" fallback voices
+        if (n.endsWith("-language")) score -= 400
+        // Prefer natural neural voices (HID/HIC/HIA/HIE for Hindi, TPD/TPF/IOL/SFG for English)
+        if (n.contains("hid") || n.contains("hic") || n.contains("tpd") || n.contains("tpf") || n.contains("iol")) {
+            score += 180
+        } else if (n.contains("hie") || n.contains("hia") || n.contains("sfg") || n.contains("iom")) {
+            score += 120
+        }
+        // Slight preference for fast offline neural voices when quality is equal
+        if (!v.isNetworkConnectionRequired) score += 60
+        return score
+    }
+
     private fun applyLanguageAndSavedVoice(langCode: String) {
         val engine = tts ?: return
         val locale = localeForCode(langCode)
@@ -141,8 +195,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val savedVoiceName = LibraryStore.getSavedVoiceForLang(appCtx, langCode)
         val voices = getVoicesForLanguage(langCode)
         val match = savedVoiceName?.let { name -> voices.firstOrNull { it.name == name } }
-            ?: voices.firstOrNull { !it.isNetworkConnectionRequired }
-            ?: voices.firstOrNull()
+            ?: voices.maxByOrNull { voiceQualityScore(it) }
 
         if (match != null) {
             try {
@@ -156,9 +209,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val engine = tts ?: return emptyList()
         val target = if (langCode == "off" || langCode.isBlank()) "en" else langCode.lowercase(Locale.ROOT)
         val all = try { engine.voices?.toList().orEmpty() } catch (_: Throwable) { emptyList() }
-        val filtered = all.filter { it.locale?.language?.lowercase(Locale.ROOT) == target }
+        val filtered = all.filter {
+            it.locale?.language?.lowercase(Locale.ROOT) == target && !it.name.endsWith("-language", true)
+        }.ifEmpty {
+            all.filter { it.locale?.language?.lowercase(Locale.ROOT) == target }
+        }
         val list = if (filtered.isNotEmpty()) filtered else all
-        return list.sortedWith(compareBy<Voice>({ it.isNetworkConnectionRequired }, { it.name }))
+        return list.sortedWith(
+            compareBy<Voice>({ it.isNetworkConnectionRequired }, { -voiceQualityScore(it) }, { it.name })
+        )
     }
 
     fun selectVoice(voice: Voice, langCode: String) {
@@ -173,16 +232,16 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     fun previewVoice(voice: Voice, langCode: String) {
         val sample = when (langCode.lowercase(Locale.ROOT)) {
-            "hi" -> "नमस्ते, यह नॉवेलएक्सप्लिन ऑफी की आवाज़ का सैंपल है।"
+            "hi" -> "नमस्ते, यह नॉवेलएक्सप्लिन ऑफी की हाई-क्वालिटी आवाज़ है।"
             "bn" -> "নমস্কার, এটি নভেলএক্সপ্লিন ভয়েসের একটি নমুনা।"
             "mr" -> "नमस्कार, हा नॉवेलएक्सप्लिन आवाजाचा नमुना आहे."
-            else -> "Hello, this is a voice preview for Novelxplin Aufi."
+            else -> "Hello, this is a studio voice preview for Novelxplin Aufi."
         }
         try {
-            val wasPlaying = _isPlaying.value
-            if (wasPlaying) pause()
+            if (_isPlaying.value) pause()
             tts?.voice = voice
             tts?.setSpeechRate(_speechRate.value)
+            tts?.setPitch(_pitch.value)
             tts?.speak(sample, TextToSpeech.QUEUE_FLUSH, Bundle(), "preview")
         } catch (_: Throwable) {}
     }
@@ -199,6 +258,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (!isReady || sentences.isEmpty()) return
         _currentIndex.value = fromIndex.coerceIn(0, sentences.size - 1)
         _isPlaying.value = true
+        requestAudioFocus()
         acquireWakeLock()
         speakCurrent()
     }
@@ -208,6 +268,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         _wordRange.value = null
         try { tts?.stop() } catch (_: Throwable) {}
         releaseWakeLock()
+        abandonAudioFocus()
         AudioPlaybackService.updateNotification(
             appCtx,
             currentTitle,
@@ -225,6 +286,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         _wordRange.value = null
         try { tts?.stop() } catch (_: Throwable) {}
         releaseWakeLock()
+        abandonAudioFocus()
         if (stopNotif) AudioPlaybackService.stopService(appCtx)
     }
 
@@ -254,6 +316,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (_isPlaying.value) speakCurrent()
     }
 
+    fun setPitch(newPitch: Float) {
+        val clamped = newPitch.coerceIn(0.8f, 1.25f)
+        _pitch.value = clamped
+        try { tts?.setPitch(clamped) } catch (_: Throwable) {}
+        if (_isPlaying.value) speakCurrent()
+    }
+
     fun setSleepTimerMinutes(minutes: Int) {
         mainHandler.removeCallbacks(sleepTicker)
         sleepAfterChapter = false
@@ -279,21 +348,55 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val text = sentences.getOrNull(idx) ?: return
         try {
             tts?.setSpeechRate(_speechRate.value)
-            val params = Bundle()
+            tts?.setPitch(_pitch.value)
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, idx.toString())
             AudioPlaybackService.updateNotification(
                 appCtx,
                 currentTitle,
-                "Line ${idx + 1}/${sentences.size} • ${_speechRate.value}x",
+                "Line ${idx + 1}/${sentences.size} • ${"%.2f".format(_speechRate.value)}x",
                 true
             )
+        } catch (_: Throwable) {}
+    }
+
+    private fun requestAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            if (_isPlaying.value) pause()
+                        }
+                    }
+                    .build()
+                focusRequest = req
+                audioManager?.requestAudioFocus(req)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun abandonAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            }
         } catch (_: Throwable) {}
     }
 
     private fun acquireWakeLock() {
         try {
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(90 * 60 * 1000L)
+                wakeLock?.acquire(120 * 60 * 1000L)
             }
         } catch (_: Throwable) {}
     }
@@ -328,10 +431,10 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         fun friendlyVoiceLabel(voice: Voice): String {
             val n = voice.name.lowercase(Locale.ROOT)
             val gender = when {
-                n.contains("hid") || n.contains("hie") || n.contains("male") && !n.contains("female") ||
+                n.contains("hid") || n.contains("hie") || (n.contains("male") && !n.contains("female")) ||
                     n.contains("-b-") || n.contains("-d-") || n.contains("tpd") -> "Male"
                 n.contains("hia") || n.contains("hic") || n.contains("female") ||
-                    n.contains("-a-") || n.contains("-c-") || n.contains("-f-") -> "Female"
+                    n.contains("-a-") || n.contains("-c-") || n.contains("-f-") || n.contains("tpf") -> "Female"
                 else -> "Voice"
             }
             val code = voice.name
@@ -341,7 +444,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 .substringAfterLast("-")
                 .uppercase(Locale.ROOT)
                 .take(8)
-            val mode = if (voice.isNetworkConnectionRequired) "Online" else "Offline"
+            val mode = if (voice.isNetworkConnectionRequired) "Online HD" else "Offline HD"
             return "$gender ($code) • $mode"
         }
     }

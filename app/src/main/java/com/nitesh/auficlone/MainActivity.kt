@@ -56,6 +56,8 @@ import com.nitesh.auficlone.data.LibraryStore
 import com.nitesh.auficlone.data.ReaderThemeMode
 import com.nitesh.auficlone.parser.ContentExtractor
 import com.nitesh.auficlone.parser.ExtractedChapter
+import com.nitesh.auficlone.parser.EpubExporter
+import com.nitesh.auficlone.parser.WebViewChapterPreloader
 import com.nitesh.auficlone.translate.NovelTranslator
 import com.nitesh.auficlone.tts.TtsManager
 import com.nitesh.auficlone.ui.AufiReaderScreen
@@ -136,7 +138,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
     var displayedSentences by remember { mutableStateOf<List<String>>(emptyList()) }
     var isTranslating by remember { mutableStateOf(false) }
     var isPreloading by remember { mutableStateOf(false) }
+    var isExportingEpub by remember { mutableStateOf(false) }
     var preloadJob by remember { mutableStateOf<Job?>(null) }
+    val translatedCache = remember { mutableStateMapOf<Int, List<String>>() }
 
     val isPlaying by ttsManager.isPlaying.collectAsState()
     val currentSentenceIdx by ttsManager.currentIndex.collectAsState()
@@ -174,6 +178,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
             } else {
                 ch.sentences
             }
+            if (lang != "off") translatedCache[chIdx] = sentences
             displayedSentences = sentences
             ttsManager.setLanguageForCode(lang)
             ttsManager.loadChapter(ch.title, sentences, startSentence)
@@ -195,23 +200,37 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
         }
     }
 
-    // Background 10-chapter preloader for Web Novels (exact Aufi 17535.jpg/17536.jpg behavior!)
-    fun startWebPreload(initialChapter: ExtractedChapter, bookId: String) {
+    // Continuous Endless Full-Book Preloader (NEVER stops at 10 — extracts Ch 2, 3... 11, 12... until full book completes!)
+    fun startWebPreload(seedChapters: List<ExtractedChapter>, bookId: String) {
+        if (seedChapters.isEmpty()) return
         preloadJob?.cancel()
         preloadJob = scope.launch(Dispatchers.IO) {
-            isPreloading = true
-            var cursor = initialChapter
-            val loaded = mutableListOf(initialChapter)
-            val visited = HashSet<String>().apply { initialChapter.sourceUrl?.let { add(it) } }
+            withContext(Dispatchers.Main) { isPreloading = true }
+            val loaded = seedChapters.toMutableList()
+            var cursor = loaded.last()
+            val visited = HashSet<String>().apply {
+                loaded.mapNotNull { it.sourceUrl }.forEach { add(it) }
+            }
+            var consecutiveFailures = 0
 
-            while (loaded.size < 10) {
-                val nextUrl = cursor.nextUrl ?: break
+            while (activeBookId == bookId && loaded.size < 2000) {
+                val nextUrl = cursor.nextUrl ?: ContentExtractor.inferNextChapterUrl(cursor.sourceUrl) ?: break
                 if (visited.contains(nextUrl)) break
                 visited.add(nextUrl)
-                val fetched = ContentExtractor.fetchChapterFromUrl(nextUrl, loaded.size + 1) ?: break
+
+                val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, loaded.size + 1)
+                    ?: ContentExtractor.fetchChapterFromUrl(nextUrl, loaded.size + 1)
+
+                if (fetched == null) {
+                    consecutiveFailures++
+                    if (consecutiveFailures >= 2) break
+                    continue
+                }
+                consecutiveFailures = 0
                 loaded.add(fetched)
                 cursor = fetched
                 val snapshot = loaded.toList()
+                val newIdx = snapshot.lastIndex
                 withContext(Dispatchers.Main) {
                     if (activeBookId == bookId) {
                         chapters = snapshot
@@ -222,12 +241,15 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         library = LibraryStore.getEntries(context)
                     }
                 }
-                // Warm translation cache for next chapter if Hindi/other translation is ON
-                if (translateLang != "off" && loaded.size <= 3) {
-                    NovelTranslator.translateSentences(fetched.sentences, translateLang)
+                // Keep next 3 chapters pre-translated ahead of current listening position!
+                if (translateLang != "off" && newIdx <= activeChapterIdx + 3) {
+                    val tr = NovelTranslator.translateSentences(fetched.sentences, translateLang)
+                    withContext(Dispatchers.Main) { translatedCache[newIdx] = tr }
                 }
+                // Gentle throttle so websites never rate-limit continuous full-book extraction
+                kotlinx.coroutines.delay(700L)
             }
-            isPreloading = false
+            withContext(Dispatchers.Main) { isPreloading = false }
         }
     }
 
@@ -241,8 +263,28 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
             }
         }
         ttsManager.onChapterComplete = {
-            if (autoAdvance && activeChapterIdx + 1 < chapters.size) {
-                activateChapter(activeBookId, activeBookTitle, chapters, activeChapterIdx + 1, 0, shouldAutoPlay = true)
+            if (autoAdvance) {
+                if (activeChapterIdx + 1 < chapters.size) {
+                    activateChapter(activeBookId, activeBookTitle, chapters, activeChapterIdx + 1, 0, shouldAutoPlay = true)
+                } else {
+                    val cur = chapters.getOrNull(activeChapterIdx)
+                    val nextUrl = cur?.nextUrl ?: ContentExtractor.inferNextChapterUrl(cur?.sourceUrl)
+                    if (!nextUrl.isNullOrBlank()) {
+                        scope.launch {
+                            Toast.makeText(context, "Loading next chapter...", Toast.LENGTH_SHORT).show()
+                            val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
+                                ?: withContext(Dispatchers.IO) { ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1) }
+                            if (fetched != null) {
+                                val updated = chapters + fetched
+                                chapters = updated
+                                activateChapter(activeBookId, activeBookTitle, updated, updated.lastIndex, 0, shouldAutoPlay = true)
+                                startWebPreload(updated, activeBookId)
+                            } else {
+                                Toast.makeText(context, "Could not auto-load next chapter", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
             }
         }
         onDispose {}
@@ -321,7 +363,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 if (ch != null) {
                     currentScreen = AppScreen.READER
                     activateChapter(entry.id, entry.title, listOf(ch), 0, entry.sentenceIndex, shouldAutoPlay = autoPlay)
-                    startWebPreload(ch, entry.id)
+                    startWebPreload(listOf(ch), entry.id)
                 } else {
                     openInBrowser(entry.sourceUrl)
                 }
@@ -457,7 +499,8 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         )
                         currentScreen = AppScreen.READER
                         activateChapter(bookId, ch.title, listOf(ch), 0, resumeLine, shouldAutoPlay = true)
-                        startWebPreload(ch, bookId)
+                        translatedCache.clear()
+                        startWebPreload(listOf(ch), bookId)
                     }
                 )
 
@@ -504,7 +547,51 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                     onToggleAutoAdvance = { autoAdvance = it; LibraryStore.setAutoAdvance(context, it) },
                     onToggleAutoPlay = { autoPlay = it; LibraryStore.setAutoPlay(context, it) },
                     onViewWebPage = { url -> openInBrowser(url) },
-                    onLoadNextWebChapter = { nextUrl -> openInBrowser(nextUrl) }
+                    onLoadNextWebChapter = { nextUrl ->
+                        scope.launch {
+                            Toast.makeText(context, "Loading next chapter...", Toast.LENGTH_SHORT).show()
+                            val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
+                                ?: withContext(Dispatchers.IO) { ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1) }
+                            if (fetched != null) {
+                                val updated = chapters + fetched
+                                chapters = updated
+                                activateChapter(activeBookId, activeBookTitle, updated, updated.lastIndex, 0, shouldAutoPlay = true)
+                                startWebPreload(updated, activeBookId)
+                            } else {
+                                openInBrowser(nextUrl)
+                            }
+                        }
+                    },
+                    onExportEpub = {
+                        if (!isExportingEpub && chapters.isNotEmpty()) {
+                            scope.launch {
+                                isExportingEpub = true
+                                Toast.makeText(context, "Building EPUB (${chapters.size} chapters)...", Toast.LENGTH_SHORT).show()
+                                val res = EpubExporter.exportChaptersToEpub(
+                                    context = context,
+                                    bookTitle = activeBookTitle.ifBlank { "Novelxplin_Book" },
+                                    chapters = chapters,
+                                    translatedMap = translatedCache.toMap(),
+                                    langCode = translateLang
+                                )
+                                isExportingEpub = false
+                                if (res.ok) {
+                                    Toast.makeText(context, "Saved EPUB: ${res.locationLabel}", Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(context, "EPUB error: ${res.error}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    onToggleContinuousExtract = {
+                        if (isPreloading) {
+                            preloadJob?.cancel()
+                            isPreloading = false
+                        } else if (chapters.isNotEmpty()) {
+                            startWebPreload(chapters, activeBookId)
+                        }
+                    },
+                    isExportingEpub = isExportingEpub
                 )
             }
         }
