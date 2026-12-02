@@ -9,6 +9,7 @@ import java.io.InputStreamReader
 import java.util.zip.ZipInputStream
 
 data class ExtractedChapter(
+    val id: String,
     val title: String,
     val sentences: List<String>,
     val nextUrl: String? = null,
@@ -17,44 +18,99 @@ data class ExtractedChapter(
 
 object ContentExtractor {
 
-    // JavaScript injected into WebView to extract clean story text + next chapter link
+    // Smart JS extractor tuned for wtr-lab.com and general webnovel sites
     val EXTRACT_SCRIPT = """
         (function() {
             try {
                 var clone = document.body.cloneNode(true);
-                var removeSelectors = 'script, style, noscript, iframe, nav, header, footer, aside, .ads, .advertisement, .comments, #comments, .sidebar';
+                var removeSelectors = [
+                    'script', 'style', 'noscript', 'iframe', 'svg',
+                    'nav', 'header', 'footer', 'aside', 'button', 'select', 'input', 'form',
+                    '.ads', '.advertisement', '.ad-container', '.ad-wrapper', '[class*="ad-"]', '[id*="ad-"]',
+                    '.comments', '#comments', '.sidebar', '.chapter-nav', '.nav-links', '.pagination',
+                    '.breadcrumb', '.breadcrumbs', '.share', '.social', '.toolbar', '.menu',
+                    '[class*="unlock"]', '[class*="contributor"]', '[class*="report"]'
+                ].join(', ');
                 clone.querySelectorAll(removeSelectors).forEach(function(el) { el.remove(); });
 
-                // Prefer common novel / article containers
-                var container = clone.querySelector('article, .chapter-content, #chapter-content, .entry-content, .reading-content, main, .content') || clone;
+                var containerSelectors = [
+                    '.chapter-body', '.chapter-content', '#chapter-content',
+                    '.novel-content', '.reading-content', '.entry-content',
+                    'article', 'main', '.content'
+                ];
+                var container = null;
+                for (var i = 0; i < containerSelectors.length; i++) {
+                    var found = clone.querySelector(containerSelectors[i]);
+                    if (found && (found.innerText || '').trim().length > 200) {
+                        container = found;
+                        break;
+                    }
+                }
+                if (!container) container = clone;
+
+                var junkPatterns = [
+                    /ad blocker detected/i,
+                    /disable your ad blocker/i,
+                    /problematic ad\?/i,
+                    /become a contributor/i,
+                    /^prevch\.?$/i,
+                    /^next$/i,
+                    /^prev$/i,
+                    /^web\s*web\+?ai/i,
+                    /^gemini-\d/i,
+                    /^\d+\s*\/\s*\d+/,
+                    /^\d+(\.\d+)?%\s*(next|prev)?$/i
+                ];
+
+                function isJunk(t) {
+                    if (!t || t.length < 15) return true;
+                    for (var j = 0; j < junkPatterns.length; j++) {
+                        if (junkPatterns[j].test(t)) return true;
+                    }
+                    return false;
+                }
 
                 var blocks = [];
                 var nodes = container.querySelectorAll('p, h1, h2, h3');
                 nodes.forEach(function(n) {
                     var t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (t.length > 20) {
+                    if (!isJunk(t)) {
                         blocks.push(t);
                     }
                 });
 
                 if (blocks.length < 3) {
                     var fallback = (container.innerText || container.textContent || '').split(/\n+/);
-                    blocks = fallback.map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 25; });
+                    blocks = fallback
+                        .map(function(s) { return s.replace(/\s+/g, ' ').trim(); })
+                        .filter(function(s) { return !isJunk(s) && s.length > 25; });
                 }
 
-                // Try to find "Next" chapter link
+                // Clean heading title
+                var h1 = document.querySelector('h1, .chapter-title, .entry-title');
+                var cleanTitle = (h1 && h1.innerText ? h1.innerText.trim() : '') || document.title || 'Web Chapter';
+                cleanTitle = cleanTitle.replace(/\s*[-|]\s*WTR-LAB.*$/i, '').trim();
+
+                // Detect Next Chapter link
                 var nextUrl = '';
-                var links = document.querySelectorAll('a[href]');
-                for (var i = 0; i < links.length; i++) {
-                    var txt = (links[i].innerText || '').trim().toLowerCase();
-                    if (txt === 'next' || txt === 'next chapter' || txt.indexOf('next chap') !== -1 || txt === 'next >' || txt === '>') {
-                        nextUrl = links[i].href;
-                        break;
+                var nextEl = document.querySelector('a[rel="next"]');
+                if (nextEl && nextEl.href) {
+                    nextUrl = nextEl.href;
+                } else {
+                    var links = document.querySelectorAll('a[href]');
+                    for (var k = 0; k < links.length; k++) {
+                        var href = links[k].href || '';
+                        if (!href || href.startsWith('javascript:')) continue;
+                        var txt = (links[k].innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (txt === 'next' || txt === 'next chapter' || txt === 'next ch.' || txt === 'next ch' || txt.indexOf('next chap') !== -1 || txt === 'next >' || txt === '>') {
+                            nextUrl = href;
+                            break;
+                        }
                     }
                 }
 
                 return JSON.stringify({
-                    title: document.title || 'Web Chapter',
+                    title: cleanTitle,
                     text: blocks.join('\n'),
                     nextUrl: nextUrl
                 });
@@ -67,14 +123,20 @@ object ContentExtractor {
     fun parseJsResult(rawResult: String?, currentUrl: String?): ExtractedChapter? {
         if (rawResult.isNullOrBlank() || rawResult == "null") return null
         return try {
-            // evaluateJavascript returns a JSON-encoded string
             val unescaped = JSONObject("{\"v\":$rawResult}").getString("v")
             val obj = JSONObject(unescaped)
             val title = obj.optString("title", "Web Chapter").ifBlank { "Web Chapter" }
             val text = obj.optString("text", "")
             val nextUrl = obj.optString("nextUrl", "").ifBlank { null }
             val sentences = splitIntoSentences(text)
-            if (sentences.isEmpty()) null else ExtractedChapter(title, sentences, nextUrl, currentUrl)
+            if (sentences.isEmpty()) null
+            else ExtractedChapter(
+                id = currentUrl ?: System.currentTimeMillis().toString(),
+                title = title,
+                sentences = sentences,
+                nextUrl = if (nextUrl == currentUrl) null else nextUrl,
+                sourceUrl = currentUrl
+            )
         } catch (_: Exception) {
             null
         }
@@ -99,7 +161,7 @@ object ContentExtractor {
             }
         }
         val sentences = splitIntoSentences(sb.toString())
-        return if (sentences.isEmpty()) null else ExtractedChapter(title, sentences)
+        return if (sentences.isEmpty()) null else ExtractedChapter(uri.toString(), title, sentences)
     }
 
     private fun readEpub(context: Context, uri: Uri, title: String): ExtractedChapter? {
@@ -123,15 +185,29 @@ object ContentExtractor {
             Html.fromHtml(html, Html.FROM_HTML_MODE_COMPACT).toString()
         }
         val sentences = splitIntoSentences(combined)
-        return if (sentences.isEmpty()) null else ExtractedChapter(title.removeSuffix(".epub"), sentences)
+        return if (sentences.isEmpty()) null else ExtractedChapter(uri.toString(), title.removeSuffix(".epub"), sentences)
     }
 
     fun splitIntoSentences(rawText: String): List<String> {
-        val cleaned = rawText.replace(Regex("\\s+"), " ").trim()
-        if (cleaned.isBlank()) return emptyList()
-        // Split on sentence boundaries while keeping punctuation
-        return cleaned.split(Regex("(?<=[.!?])\\s+"))
+        // Normalize spaces and insert missing space after punctuation like "stopped.Spending"
+        val normalized = rawText
+            .replace(Regex("\\s+"), " ")
+            .replace(Regex("([.!?])([A-Z\"“])"), "$1 $2")
+            .replace(Regex(",([A-Za-z])"), ", $1")
+            .trim()
+        if (normalized.isBlank()) return emptyList()
+
+        val noisePhrases = listOf(
+            "Ad Blocker Detected",
+            "disable your ad blocker",
+            "Problematic ad?",
+            "Become a contributor"
+        )
+
+        return normalized.split(Regex("(?<=[.!?।])\\s+"))
             .map { it.trim() }
-            .filter { it.length > 2 }
+            .filter { s ->
+                s.length > 3 && noisePhrases.none { noise -> s.contains(noise, ignoreCase = true) }
+            }
     }
 }
