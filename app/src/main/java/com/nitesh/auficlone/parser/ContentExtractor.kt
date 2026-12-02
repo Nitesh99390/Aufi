@@ -3,8 +3,10 @@ package com.nitesh.auficlone.parser
 import android.content.Context
 import android.net.Uri
 import android.text.Html
+import android.webkit.CookieManager
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import net.dankito.readability4j.extended.Readability4JExtended
 import org.jsoup.nodes.Document
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -108,9 +110,16 @@ object ContentExtractor {
                 var hEl = container.querySelector('h1, h2, .chapter-title') || document.querySelector('h1, .chapter-title');
                 if (hEl) heading = (hEl.innerText || '').replace(/\s+/g, ' ').trim();
 
-                // Zero-missing-line extraction: preserve every paragraph & <br>-separated line in DOM order
+                // Zero-missing-line extraction: WTR-LAB div[data-line] + <p> + <br> preservation
                 var blocks = [];
-                var pNodes = container.querySelectorAll('p');
+                var dataLines = container.querySelectorAll('div[data-line]');
+                if (dataLines.length >= 3) {
+                    dataLines.forEach(function(n) {
+                        var t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (t.length >= 2) blocks.push(t);
+                    });
+                }
+                var pNodes = blocks.length >= 3 ? [] : container.querySelectorAll('p');
                 if (pNodes.length >= 4) {
                     pNodes.forEach(function(n) {
                         var htmlWithNl = (n.innerHTML || '').replace(/<br\s*\/?>/gi, '\n');
@@ -131,19 +140,36 @@ object ContentExtractor {
                     blocks = rawLines;
                 }
 
-                // Find Next / Prev chapter links
+                // Find Next / Prev chapter links (English, Chinese, Hindi, Japanese, Korean + rel/id/class selectors)
                 var nextUrl = '';
                 var prevUrl = '';
+                var relNext = document.querySelector('link[rel="next"], a[rel="next"], #next_chap, #next-chapter, .next-chapter a, a.next_page, a.btn-next, a.next');
+                if (relNext && relNext.href && relNext.href.indexOf('javascript:') !== 0 && relNext.href !== window.location.href) {
+                    nextUrl = relNext.href;
+                }
                 var links = document.querySelectorAll('a[href]');
                 for (var i = 0; i < links.length; i++) {
                     var href = links[i].href || '';
-                    if (!href || href.indexOf('javascript:') === 0 || href === window.location.href) continue;
-                    var txt = (links[i].innerText || links[i].getAttribute('aria-label') || links[i].title || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    var cls = (links[i].className || '').toString().toLowerCase();
-                    if (!nextUrl && (txt === 'next' || txt === 'next chapter' || txt === 'next >' || txt === 'next »' || txt.indexOf('next chap') !== -1 || cls.indexOf('next') !== -1)) {
+                    if (!href || href.indexOf('javascript:') === 0 || href.indexOf('#') === 0 || href === window.location.href) continue;
+                    var rawTxt = (links[i].innerText || links[i].textContent || links[i].getAttribute('aria-label') || links[i].title || '').replace(/\s+/g, ' ').trim();
+                    var txt = rawTxt.toLowerCase();
+                    var cls = ((links[i].className || '') + ' ' + (links[i].id || '')).toLowerCase();
+                    if (!nextUrl && (
+                        txt === 'next' || txt === 'next chapter' || txt === 'next page' || txt === 'next >' || txt === 'next »' || txt === '→' || txt === '»' ||
+                        txt.indexOf('next chap') !== -1 || txt.indexOf('next page') !== -1 ||
+                        rawTxt.indexOf('下一章') !== -1 || rawTxt.indexOf('下一页') !== -1 || rawTxt.indexOf('下章') !== -1 ||
+                        rawTxt.indexOf('下页') !== -1 || rawTxt.indexOf('下一节') !== -1 || rawTxt.indexOf('下一篇') !== -1 ||
+                        rawTxt.indexOf('下一话') !== -1 || rawTxt.indexOf('下一話') !== -1 || rawTxt.indexOf('下回') !== -1 ||
+                        rawTxt.indexOf('अगला') !== -1 || rawTxt.indexOf('次の話') !== -1 || rawTxt.indexOf('다음화') !== -1 ||
+                        cls.indexOf('next_chap') !== -1 || cls.indexOf('next-chap') !== -1 || cls.indexOf('btn-next') !== -1 || cls.indexOf('nextpage') !== -1
+                    )) {
                         nextUrl = href;
                     }
-                    if (!prevUrl && (txt === 'prev' || txt === 'previous' || txt === 'prev chapter' || txt === '< prev' || txt.indexOf('prev chap') !== -1 || cls.indexOf('prev') !== -1)) {
+                    if (!prevUrl && (
+                        txt === 'prev' || txt === 'previous' || txt === 'prev chapter' || txt === '< prev' || txt.indexOf('prev chap') !== -1 ||
+                        rawTxt.indexOf('上一章') !== -1 || rawTxt.indexOf('上一页') !== -1 || rawTxt.indexOf('上章') !== -1 ||
+                        cls.indexOf('prev_chap') !== -1 || cls.indexOf('prev-chap') !== -1
+                    )) {
                         prevUrl = href;
                     }
                 }
@@ -184,11 +210,15 @@ object ContentExtractor {
      */
     fun fetchChapterFromUrl(url: String, chapterNum: Int): ExtractedChapter? {
         return try {
-            val doc: Document = Jsoup.connect(url)
+            val browserCookies = try {
+                CookieManager.getInstance().getCookie(url).orEmpty()
+            } catch (_: Throwable) { "" }
+            val conn = Jsoup.connect(url)
                 .userAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
-                .timeout(12_000)
+                .timeout(15_000)
                 .followRedirects(true)
-                .get()
+            if (browserCookies.isNotBlank()) conn.header("Cookie", browserCookies)
+            val doc: Document = conn.get()
 
             var nextUrl: String? = null
             var prevUrl: String? = null
@@ -197,7 +227,7 @@ object ContentExtractor {
                 if (absHref.isBlank() || absHref == url) continue
                 val txt = a.text().trim().lowercase(Locale.ROOT)
                 val cls = a.className().lowercase(Locale.ROOT)
-                if (nextUrl == null && (txt == "next" || txt == "next chapter" || txt.contains("next chap") || txt == "next >" || cls.contains("next"))) {
+                if (nextUrl == null && (txt == "next" || txt == "next chapter" || txt.contains("next chap") || txt == "next >" || txt.contains("下一章") || txt.contains("下一页") || txt.contains("下章") || txt.contains("下一节") || cls.contains("next"))) {
                     nextUrl = absHref
                 }
                 if (prevUrl == null && (txt == "prev" || txt == "previous" || txt.contains("prev chap") || cls.contains("prev"))) {
@@ -207,32 +237,40 @@ object ContentExtractor {
 
             doc.select("script,style,noscript,iframe,svg,nav,header,footer,aside,button,form,select,.ads,.advertisement,.ad-container,.adblock,.comments,#comments,.sidebar,.pagination,.chapter-nav,.alert,.modal,.popup").remove()
 
-            val selectors = listOf(
-                ".chapter-body", ".chapter-content", "#chapter-content",
-                ".reading-content", ".entry-content", ".novel-content",
-                "article", "main", ".content"
-            )
-            val container = selectors.firstNotNullOfOrNull { sel ->
-                doc.selectFirst(sel)?.takeIf { it.text().length > 200 }
-            } ?: doc.body()
+            // Use Mozilla Firefox Readability4JExtended for universal ad-free extraction on ANY website!
+            val article = try {
+                Readability4JExtended(url, doc.outerHtml()).parse()
+            } catch (_: Throwable) {
+                null
+            }
+            val readabilityText = article?.textContent?.trim().orEmpty()
+            val title = cleanTitle(article?.title?.takeIf { it.isNotBlank() } ?: doc.title())
 
-            val heading = container.selectFirst("h1, h2, .chapter-title")?.text()?.trim().orEmpty()
-            val title = cleanTitle(heading.ifBlank { doc.title() })
-
-            val rawBlocks = container.select("p")
-                .map { it.text().trim() }
-                .filter { it.length >= 2 }
-                .ifEmpty {
-                    container.text().split(Regex("\\n+")).map { it.trim() }.filter { it.length > 15 }
-                }
-
-            val sentences = cleanAndSplitParagraphs(rawBlocks.joinToString("\n"))
+            val sentences = if (readabilityText.length >= 160) {
+                cleanAndSplitParagraphs(readabilityText)
+            } else {
+                val selectors = listOf(
+                    ".chapter-body", ".chapter-content", "#chapter-content",
+                    ".reading-content", ".entry-content", ".novel-content",
+                    "article", "main", ".content"
+                )
+                val container = selectors.firstNotNullOfOrNull { sel ->
+                    doc.selectFirst(sel)?.takeIf { it.text().length > 200 }
+                } ?: doc.body()
+                val rawBlocks = container.select("div[data-line], p")
+                    .map { it.text().trim() }
+                    .filter { it.length >= 2 }
+                    .ifEmpty {
+                        container.text().split(Regex("\\n+")).map { it.trim() }.filter { it.length > 10 }
+                    }
+                cleanAndSplitParagraphs(rawBlocks.joinToString("\n"))
+            }
             if (sentences.size < 2) return null
 
             ExtractedChapter(
                 title = title,
                 sentences = sentences,
-                nextUrl = nextUrl,
+                nextUrl = nextUrl ?: inferNextChapterUrl(url),
                 prevUrl = prevUrl,
                 sourceUrl = url,
                 chapterNumber = chapterNum
@@ -295,13 +333,31 @@ object ContentExtractor {
         }
     }
 
+    private fun isEpubTextEntry(name: String): Boolean {
+        val l = name.lowercase(Locale.ROOT)
+        return l.endsWith(".xhtml") || l.endsWith(".html") || l.endsWith(".htm") ||
+            l.endsWith(".xml") || l.endsWith(".opf") || l.endsWith(".ncx")
+    }
+
+    private fun normalizeZipPath(path: String): String {
+        val out = ArrayList<String>()
+        for (seg in path.split('/')) {
+            when (seg) {
+                "", "." -> {}
+                ".." -> if (out.isNotEmpty()) out.removeAt(out.lastIndex)
+                else -> out.add(seg)
+            }
+        }
+        return out.joinToString("/")
+    }
+
     private fun readEpubChapters(context: Context, uri: Uri, fileName: String): List<ExtractedChapter> {
         val entries = LinkedHashMap<String, ByteArray>()
         context.contentResolver.openInputStream(uri)?.use { input ->
             ZipInputStream(input).use { zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
-                    if (!entry.isDirectory) {
+                    if (!entry.isDirectory && isEpubTextEntry(entry.name)) {
                         entries[entry.name] = zip.readBytes()
                     }
                     zip.closeEntry()
@@ -327,15 +383,20 @@ object ContentExtractor {
                 val idToHref = HashMap<String, String>()
                 Regex("<item\\b[^>]*>").findAll(opfText).forEach { m ->
                     val tag = m.value
-                    val id = Regex("id=\"([^\"]+)\"").find(tag)?.groupValues?.getOrNull(1)
-                    val href = Regex("href=\"([^\"]+)\"").find(tag)?.groupValues?.getOrNull(1)
+                    val id = Regex("\\bid=[\"']([^\"']+)[\"']").find(tag)?.groupValues?.getOrNull(1)
+                    val href = Regex("\\bhref=[\"']([^\"']+)[\"']").find(tag)?.groupValues?.getOrNull(1)
                     if (id != null && href != null) idToHref[id] = href
                 }
-                Regex("<itemref\\b[^>]*idref=\"([^\"]+)\"").findAll(opfText).forEach { m ->
+                Regex("<itemref\\b[^>]*idref=[\"']([^\"']+)[\"']").findAll(opfText).forEach { m ->
                     val idref = m.groupValues[1]
                     val href = idToHref[idref] ?: return@forEach
-                    val full = (opfDir + href).replace("//", "/")
-                    if (entries.containsKey(full)) orderedHtmlPaths.add(full)
+                    val decoded = try { java.net.URLDecoder.decode(href.replace("+", "%2B"), "UTF-8") } catch (_: Throwable) { href }
+                    val full = normalizeZipPath(opfDir + decoded)
+                    val raw = normalizeZipPath(opfDir + href)
+                    when {
+                        entries.containsKey(full) -> orderedHtmlPaths.add(full)
+                        entries.containsKey(raw) -> orderedHtmlPaths.add(raw)
+                    }
                 }
             }
         } catch (_: Throwable) {}
@@ -385,19 +446,43 @@ object ContentExtractor {
                 line = rx.replace(line, " ").replace(Regex("\\s+"), " ").trim()
             }
             if (line.length < 2) continue
+            // Separator lines like "-----" or "* * *" have nothing to read aloud
+            if (line.none { it.isLetterOrDigit() }) continue
             if (NOISE_LINE_PATTERNS.any { it.matches(line) }) continue
 
-            // Split long paragraphs into crisp sentences (supports English .!? and Hindi ।)
+            // Split long paragraphs into crisp sentences (English .!? / Hindi । / CJK 。！？)
             if (line.length > 260) {
-                val parts = line.split(Regex("(?<=[.!?।])\\s+"))
+                val parts = line.split(SENTENCE_SPLIT)
                     .map { it.trim() }
                     .filter { it.length >= 2 }
+                    .flatMap { hardChunk(it) }
                 result.addAll(parts)
             } else {
                 result.add(line)
             }
         }
         return result
+    }
+
+    private val SENTENCE_SPLIT = Regex("(?<=[.!?।])\\s+|(?<=[。！？])")
+
+    // TextToSpeech rejects input longer than getMaxSpeechInputLength() (4000), so never hand it a huge line
+    private const val MAX_UTTERANCE_CHARS = 3000
+
+    private fun hardChunk(text: String): List<String> {
+        if (text.length <= MAX_UTTERANCE_CHARS) return listOf(text)
+        val out = ArrayList<String>()
+        var rest = text
+        while (rest.length > MAX_UTTERANCE_CHARS) {
+            val window = rest.substring(0, MAX_UTTERANCE_CHARS)
+            val cut = window.lastIndexOfAny(charArrayOf(' ', ',', '，', '、', ';', '；')).let {
+                if (it < MAX_UTTERANCE_CHARS / 2) MAX_UTTERANCE_CHARS else it + 1
+            }
+            out.add(rest.substring(0, cut).trim())
+            rest = rest.substring(cut).trim()
+        }
+        if (rest.isNotEmpty()) out.add(rest)
+        return out.filter { it.isNotEmpty() }
     }
 
     fun cleanTitle(raw: String): String {
@@ -411,8 +496,9 @@ object ContentExtractor {
         val patterns = listOf(
             Regex("(?i)(chapter[-_/])(\\d+)"),
             Regex("(?i)(ch[-_/])(\\d+)"),
-            Regex("(?i)(/c)(\\d+)(?=[/?#]|$)"),
-            Regex("(?i)(/)(\\d+)(?=[/?#]|$)")
+            Regex("(?i)(/c)(\\d+)(?=[./?#]|$)"),
+            Regex("(?i)(/)(\\d+)(\\.html?)(?=[?#]|$)"),
+            Regex("(?i)(/)(\\d+)(/?)(?=[?#]|$)")
         )
         for (rx in patterns) {
             val matches = rx.findAll(currentUrl).toList()
@@ -420,7 +506,8 @@ object ContentExtractor {
             val prefix = last.groupValues[1]
             val num = last.groupValues[2].toIntOrNull() ?: continue
             if (num in 0..50_000) {
-                val replaced = prefix + (num + 1).toString()
+                val suffix = last.groupValues.getOrNull(3).orEmpty()
+                val replaced = prefix + (num + 1).toString() + suffix
                 return currentUrl.substring(0, last.range.first) + replaced + currentUrl.substring(last.range.last + 1)
             }
         }

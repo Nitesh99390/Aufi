@@ -79,13 +79,13 @@ class AudioPlaybackService : Service() {
             ACTION_PREV -> activeManager?.skipPrevious()
             ACTION_NEXT -> activeManager?.skipNext()
             ACTION_STOP -> {
-                activeManager?.pause()
+                activeManager?.pause(updateNotification = false)
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Novelxplin Aufi"
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "ANE"
                 val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE) ?: "Listening..."
                 val playing = intent?.getBooleanExtra(EXTRA_PLAYING, true) ?: true
                 val notif = buildNotification(title, subtitle, playing)

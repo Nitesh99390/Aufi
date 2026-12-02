@@ -17,7 +17,7 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Zero-dependency standards-compliant EPUB generator.
- * Saves directly to Downloads/NovelxplinAufi/<BookTitle>.epub (works on Android 8-15 without storage permission popups).
+ * Saves directly to Downloads/ANE/<BookTitle>.epub (works on Android 8-15 without storage permission popups).
  */
 object EpubExporter {
 
@@ -43,33 +43,36 @@ object EpubExporter {
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(65)
-            .ifBlank { "Novelxplin_Book" }
+            .ifBlank { "ANE_Book" }
         val langSuffix = if (langCode != "off" && langCode.isNotBlank()) "_${langCode.uppercase()}" else ""
         val fileName = "${safeName}${langSuffix}_${chapters.size}ch.epub"
 
+        var createdUri: android.net.Uri? = null
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                     put(MediaStore.Downloads.MIME_TYPE, "application/epub+zip")
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/NovelxplinAufi")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ANE")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val resolver = context.applicationContext.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return@withContext ExportResult(false, fileName, "", "Failed to create Downloads entry")
+                createdUri = uri
                 resolver.openOutputStream(uri)?.use { os ->
                     writeEpubStream(os, bookTitle, chapters, translatedMap, langCode)
                 } ?: return@withContext ExportResult(false, fileName, "", "Failed to open output stream")
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                ExportResult(true, fileName, "Downloads/NovelxplinAufi/$fileName")
+                ExportResult(true, fileName, "Downloads/ANE/$fileName")
             } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "NovelxplinAufi"
-                )
+                // Android 8/9: writing to public Downloads needs WRITE_EXTERNAL_STORAGE (runtime prompt).
+                // The app-specific Downloads folder needs no permission, so use that.
+                val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: context.filesDir
+                val dir = File(base, "ANE")
                 if (!dir.exists()) dir.mkdirs()
                 val outFile = File(dir, fileName)
                 FileOutputStream(outFile).use { os ->
@@ -78,6 +81,8 @@ object EpubExporter {
                 ExportResult(true, fileName, outFile.absolutePath)
             }
         } catch (t: Throwable) {
+            // Don't leave a half-written, invisible "pending" file behind
+            try { createdUri?.let { context.applicationContext.contentResolver.delete(it, null, null) } } catch (_: Throwable) {}
             ExportResult(false, fileName, "", t.localizedMessage ?: "EPUB export failed")
         }
     }
@@ -186,7 +191,7 @@ $navPoints  </navMap>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>$escapedBook</dc:title>
-    <dc:creator>Novelxplin Aufi</dc:creator>
+    <dc:creator>ANE</dc:creator>
     <dc:language>$xmlLang</dc:language>
     <dc:identifier id="BookId">$bookUid</dc:identifier>
   </metadata>
@@ -207,7 +212,11 @@ $spineItems  </spine>
     }
 
     private fun escapeXml(input: String): String {
-        return input
+        // Scraped text can contain control characters that are illegal in XML 1.0 and break the whole EPUB
+        val cleaned = input.filter { c ->
+            c == '\t' || c == '\n' || c == '\r' || (c >= ' ' && c != '\uFFFE' && c != '\uFFFF')
+        }
+        return cleaned
             .replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")

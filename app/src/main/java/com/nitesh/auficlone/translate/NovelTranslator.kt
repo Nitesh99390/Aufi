@@ -49,13 +49,14 @@ object NovelTranslator {
         val cacheKey = "$targetLang|${sentences.firstOrNull().orEmpty().take(40)}|${sentences.size}|${sentences.hashCode()}"
         chapterCache[cacheKey]?.let { return@withContext it }
 
+        val fail = Failure()
         val output = ArrayList<String>(sentences.size)
         val batch = ArrayList<String>()
         var batchChars = 0
 
         suspend fun flushBatch() {
             if (batch.isEmpty()) return
-            val translated = translateBatch(batch, targetLang)
+            val translated = translateBatch(batch, targetLang, fail)
             output.addAll(translated)
             batch.clear()
             batchChars = 0
@@ -71,25 +72,30 @@ object NovelTranslator {
         flushBatch()
 
         val finalResult = if (output.size == sentences.size) output else sentences
-        chapterCache[cacheKey] = finalResult
+        // Only cache real translations; a failed/rate-limited attempt must be retried next time
+        if (!fail.failed && output.size == sentences.size) chapterCache[cacheKey] = finalResult
         finalResult
     }
 
-    private fun translateBatch(lines: List<String>, targetLang: String): List<String> {
+    // Set when any request failed (rate limit, offline...) so we never cache untranslated text as "translated"
+    private class Failure { @Volatile var failed = false }
+
+    private fun translateBatch(lines: List<String>, targetLang: String, fail: Failure): List<String> {
         if (lines.size == 1) {
-            return listOf(translateSingle(lines[0], targetLang))
+            return listOf(translateSingle(lines[0], targetLang, fail))
         }
         val joined = lines.joinToString("\n")
-        val translatedJoined = translateSingle(joined, targetLang)
+        val translatedJoined = translateSingle(joined, targetLang, fail)
         val split = translatedJoined.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
         if (split.size == lines.size) {
             return split
         }
-        // Fallback: translate individually if line count drifted
-        return lines.map { translateSingle(it, targetLang) }
+        // Fallback: translate individually if line count drifted (skip when the service is failing anyway)
+        if (fail.failed) return lines
+        return lines.map { translateSingle(it, targetLang, fail) }
     }
 
-    private fun translateSingle(text: String, targetLang: String): String {
+    private fun translateSingle(text: String, targetLang: String, fail: Failure): String {
         if (text.isBlank()) return text
         var conn: HttpURLConnection? = null
         return try {
@@ -101,7 +107,10 @@ object NovelTranslator {
                 readTimeout = 12_000
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
-            if (conn.responseCode !in 200..299) return text
+            if (conn.responseCode !in 200..299) {
+                fail.failed = true
+                return text
+            }
             val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
             val outer = JSONArray(raw)
             val segments = outer.optJSONArray(0) ?: return text
@@ -113,6 +122,7 @@ object NovelTranslator {
             }
             sb.toString().ifBlank { text }
         } catch (_: Throwable) {
+            fail.failed = true
             text
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}

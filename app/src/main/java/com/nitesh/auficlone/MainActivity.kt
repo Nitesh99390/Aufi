@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -58,6 +59,7 @@ import com.nitesh.auficlone.parser.ContentExtractor
 import com.nitesh.auficlone.parser.ExtractedChapter
 import com.nitesh.auficlone.parser.EpubExporter
 import com.nitesh.auficlone.parser.WebViewChapterPreloader
+import com.nitesh.auficlone.parser.WtrLabDirectFetcher
 import com.nitesh.auficlone.translate.NovelTranslator
 import com.nitesh.auficlone.tts.TtsManager
 import com.nitesh.auficlone.ui.AufiReaderScreen
@@ -121,6 +123,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
 
     var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     var browserUrl by remember { mutableStateOf("https://wtr-lab.com") }
+    var returnToReaderFromBrowser by remember { mutableStateOf(false) }
 
     // Persistent Library & Reader Preferences
     var library by remember { mutableStateOf(LibraryStore.getEntries(context)) }
@@ -141,6 +144,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
     var isExportingEpub by remember { mutableStateOf(false) }
     var preloadJob by remember { mutableStateOf<Job?>(null) }
     val translatedCache = remember { mutableStateMapOf<Int, List<String>>() }
+    // Guards against a slow translation of an old chapter overwriting a newer chapter selection
+    val activateGen = remember { intArrayOf(0) }
+    val activateJob = remember { arrayOfNulls<Job>(1) }
 
     val isPlaying by ttsManager.isPlaying.collectAsState()
     val currentSentenceIdx by ttsManager.currentIndex.collectAsState()
@@ -162,20 +168,28 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
         shouldAutoPlay: Boolean = autoPlay
     ) {
         val ch = chapterList.getOrNull(chIdx) ?: return
+        // Translations are cached by chapter index, so they must never leak across books
+        if (activeBookId != bookId) translatedCache.clear()
         activeBookId = bookId
         activeBookTitle = bookTitle
         chapters = chapterList
         activeChapterIdx = chIdx
 
-        scope.launch {
+        val gen = ++activateGen[0]
+        activateJob[0]?.cancel()
+        activateJob[0] = scope.launch {
             val lang = translateLang
             val sentences = if (lang != "off") {
                 isTranslating = true
+                // Stop reading the previous chapter while the new one is being translated
+                ttsManager.pause()
                 displayedSentences = ch.sentences
                 val tr = NovelTranslator.translateSentences(ch.sentences, lang)
+                if (gen != activateGen[0]) return@launch
                 isTranslating = false
                 tr
             } else {
+                isTranslating = false
                 ch.sentences
             }
             if (lang != "off") translatedCache[chIdx] = sentences
@@ -218,8 +232,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 if (visited.contains(nextUrl)) break
                 visited.add(nextUrl)
 
-                val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, loaded.size + 1)
+                val fetched = WtrLabDirectFetcher.fetchChapter(nextUrl, loaded.size + 1)
                     ?: ContentExtractor.fetchChapterFromUrl(nextUrl, loaded.size + 1)
+                    ?: WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, loaded.size + 1)
 
                 if (fetched == null) {
                     consecutiveFailures++
@@ -246,8 +261,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                     val tr = NovelTranslator.translateSentences(fetched.sentences, translateLang)
                     withContext(Dispatchers.Main) { translatedCache[newIdx] = tr }
                 }
-                // Gentle throttle so websites never rate-limit continuous full-book extraction
-                kotlinx.coroutines.delay(700L)
+                // Polite anti-Cloudflare pacing: 12s/chapter on WTR-LAB (never rate-limits when logged in!), 1.5s on other sites
+                val delayMs = if (WtrLabDirectFetcher.isWtrLabChapterUrl(nextUrl)) 12_000L else 1_500L
+                kotlinx.coroutines.delay(delayMs)
             }
             withContext(Dispatchers.Main) { isPreloading = false }
         }
@@ -272,8 +288,10 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                     if (!nextUrl.isNullOrBlank()) {
                         scope.launch {
                             Toast.makeText(context, "Loading next chapter...", Toast.LENGTH_SHORT).show()
-                            val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
-                                ?: withContext(Dispatchers.IO) { ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1) }
+                            val fetched = withContext(Dispatchers.IO) {
+                                WtrLabDirectFetcher.fetchChapter(nextUrl, chapters.size + 1)
+                                    ?: ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1)
+                            } ?: WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
                             if (fetched != null) {
                                 val updated = chapters + fetched
                                 chapters = updated
@@ -340,7 +358,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
         }
     }
 
-    fun openInBrowser(input: String) {
+    fun openInBrowser(input: String, fromReader: Boolean = false) {
         val trimmed = input.trim()
         browserUrl = when {
             trimmed.isEmpty() -> "https://wtr-lab.com"
@@ -348,6 +366,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
             trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
             else -> "https://www.google.com/search?q=${Uri.encode(trimmed)}"
         }
+        returnToReaderFromBrowser = fromReader
         currentScreen = AppScreen.BROWSER
     }
 
@@ -358,8 +377,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
             scope.launch {
                 Toast.makeText(context, "Loading ${entry.title}...", Toast.LENGTH_SHORT).show()
                 val ch = withContext(Dispatchers.IO) {
-                    ContentExtractor.fetchChapterFromUrl(entry.sourceUrl, entry.chapterIndex + 1)
-                }
+                    WtrLabDirectFetcher.fetchChapter(entry.sourceUrl, entry.chapterIndex + 1)
+                        ?: ContentExtractor.fetchChapterFromUrl(entry.sourceUrl, entry.chapterIndex + 1)
+                } ?: WebViewChapterPreloader.fetchRenderedChapter(context, entry.sourceUrl, entry.chapterIndex + 1)
                 if (ch != null) {
                     currentScreen = AppScreen.READER
                     activateChapter(entry.id, entry.title, listOf(ch), 0, entry.sentenceIndex, shouldAutoPlay = autoPlay)
@@ -369,6 +389,12 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 }
             }
         }
+    }
+
+    // System back from Reader / Library / Settings goes Home instead of closing the whole app
+    BackHandler(enabled = currentScreen == AppScreen.READER || currentScreen == AppScreen.LIBRARY || currentScreen == AppScreen.SETTINGS) {
+        if (currentScreen == AppScreen.READER) library = LibraryStore.getEntries(context)
+        currentScreen = AppScreen.HOME
     }
 
     val showBottomChrome = currentScreen == AppScreen.HOME || currentScreen == AppScreen.LIBRARY || currentScreen == AppScreen.SETTINGS
@@ -410,7 +436,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                                 library = LibraryStore.getEntries(context)
                                 currentScreen = AppScreen.LIBRARY
                             },
-                            icon = { Icon(Icons.Default.LibraryBooks, contentDescription = "Library") },
+                            icon = { Icon(Icons.AutoMirrored.Filled.LibraryBooks, contentDescription = "Library") },
                             label = { Text("Library") },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = AufiOrange,
@@ -468,7 +494,11 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                     autoPlay = autoPlay,
                     fontSizeSp = fontSizeSp,
                     onChangeTheme = { themeMode = it; LibraryStore.setTheme(context, it) },
-                    onChangeLang = { translateLang = it; LibraryStore.setTranslateLang(context, it) },
+                    onChangeLang = {
+                        if (it != translateLang) translatedCache.clear()
+                        translateLang = it
+                        LibraryStore.setTranslateLang(context, it)
+                    },
                     onToggleAutoAdvance = { autoAdvance = it; LibraryStore.setAutoAdvance(context, it) },
                     onToggleAutoPlay = { autoPlay = it; LibraryStore.setAutoPlay(context, it) },
                     onChangeFontSize = { fontSizeSp = it; LibraryStore.setFontSize(context, it) }
@@ -477,7 +507,10 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 AppScreen.BROWSER -> AufiBrowserScreen(
                     initialUrl = browserUrl,
                     translateLang = translateLang,
-                    onClose = { currentScreen = AppScreen.HOME },
+                    onClose = {
+                        currentScreen = if (returnToReaderFromBrowser && chapters.isNotEmpty()) AppScreen.READER else AppScreen.HOME
+                        returnToReaderFromBrowser = false
+                    },
                     onExtractChapter = { ch ->
                         val bookId = LibraryStore.normalizeBookKey(ch.title)
                         val prev = LibraryStore.findByNormalizedTitle(context, ch.title)
@@ -534,6 +567,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         activateChapter(activeBookId, activeBookTitle, chapters, idx, 0, shouldAutoPlay = autoPlay)
                     },
                     onChangeTranslateLang = { newLang ->
+                        if (newLang != translateLang) translatedCache.clear()
                         translateLang = newLang
                         LibraryStore.setTranslateLang(context, newLang)
                         activateChapter(
@@ -546,12 +580,14 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                     onChangeFontSize = { fontSizeSp = it; LibraryStore.setFontSize(context, it) },
                     onToggleAutoAdvance = { autoAdvance = it; LibraryStore.setAutoAdvance(context, it) },
                     onToggleAutoPlay = { autoPlay = it; LibraryStore.setAutoPlay(context, it) },
-                    onViewWebPage = { url -> openInBrowser(url) },
+                    onViewWebPage = { url -> openInBrowser(url, fromReader = true) },
                     onLoadNextWebChapter = { nextUrl ->
                         scope.launch {
                             Toast.makeText(context, "Loading next chapter...", Toast.LENGTH_SHORT).show()
-                            val fetched = WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
-                                ?: withContext(Dispatchers.IO) { ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1) }
+                            val fetched = withContext(Dispatchers.IO) {
+                                WtrLabDirectFetcher.fetchChapter(nextUrl, chapters.size + 1)
+                                    ?: ContentExtractor.fetchChapterFromUrl(nextUrl, chapters.size + 1)
+                            } ?: WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, chapters.size + 1)
                             if (fetched != null) {
                                 val updated = chapters + fetched
                                 chapters = updated
@@ -569,9 +605,9 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                                 Toast.makeText(context, "Building EPUB (${chapters.size} chapters)...", Toast.LENGTH_SHORT).show()
                                 val res = EpubExporter.exportChaptersToEpub(
                                     context = context,
-                                    bookTitle = activeBookTitle.ifBlank { "Novelxplin_Book" },
+                                    bookTitle = activeBookTitle.ifBlank { "ANE_Book" },
                                     chapters = chapters,
-                                    translatedMap = translatedCache.toMap(),
+                                    translatedMap = if (translateLang == "off") emptyMap() else translatedCache.toMap(),
                                     langCode = translateLang
                                 )
                                 isExportingEpub = false
@@ -587,8 +623,16 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         if (isPreloading) {
                             preloadJob?.cancel()
                             isPreloading = false
+                            Toast.makeText(context, "Paused background extraction", Toast.LENGTH_SHORT).show()
                         } else if (chapters.isNotEmpty()) {
-                            startWebPreload(chapters, activeBookId)
+                            val last = chapters.last()
+                            val next = last.nextUrl ?: ContentExtractor.inferNextChapterUrl(last.sourceUrl)
+                            if (next.isNullOrBlank()) {
+                                Toast.makeText(context, "No next chapter link found on this page", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Loading next chapters in background...", Toast.LENGTH_SHORT).show()
+                                startWebPreload(chapters, activeBookId)
+                            }
                         }
                     },
                     isExportingEpub = isExportingEpub
@@ -1157,6 +1201,11 @@ fun AufiBrowserScreen(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (url != null) currentUrl = url
                             }
+
+                            // Next.js / SPA sites (WTR-LAB) change the URL without a page load
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                if (url != null) currentUrl = url
+                            }
                         }
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1167,6 +1216,7 @@ fun AufiBrowserScreen(
                         webViewRef = this
                     }
                 },
+                onRelease = { it.stopLoading(); it.destroy() },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -1175,7 +1225,8 @@ fun AufiBrowserScreen(
         FloatingActionButton(
             onClick = {
                 webViewRef?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
-                    val chapter = ContentExtractor.parseJsResult(result, currentUrl)
+                    val liveUrl = webViewRef?.url ?: currentUrl
+                    val chapter = ContentExtractor.parseJsResult(result, liveUrl)
                     if (chapter != null) {
                         onExtractChapter(chapter)
                     } else {

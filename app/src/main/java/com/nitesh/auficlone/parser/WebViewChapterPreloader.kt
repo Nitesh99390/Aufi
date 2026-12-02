@@ -1,9 +1,13 @@
 package com.nitesh.auficlone.parser
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -16,24 +20,24 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 /**
- * Headless hidden WebView chapter preloader (same technique as Aufi).
- * Shares CookieManager / Cloudflare clearance with the in-app browser and waits for
- * Next.js / React / WTR-LAB dynamic content to render before running ContentExtractor.EXTRACT_SCRIPT.
+ * Window-attached invisible WebView chapter preloader (exact Aufi architecture).
+ * Attaching at real layout dimensions off-screen (alpha = 0f) ensures Android Chromium
+ * runs full JS/React/Next.js/Cloudflare hydration AND computes full DOM layout for innerText.
  */
 object WebViewChapterPreloader {
 
-    @SuppressLint("SetJavaScriptEnabled")
     suspend fun fetchRenderedChapter(
         context: Context,
         url: String,
         chapterNum: Int,
-        timeoutMs: Long = 16_000L
+        timeoutMs: Long = 18_000L
     ): ExtractedChapter? {
         val first = fetchOnce(context, url, chapterNum, timeoutMs)
-        if (first != null && first.sentences.size >= 3) return first
+        if (first != null && first.sentences.size >= 2) return first
         return fetchOnce(context, url, chapterNum, timeoutMs)
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     private suspend fun fetchOnce(
         context: Context,
         url: String,
@@ -45,6 +49,7 @@ object WebViewChapterPreloader {
                 val handler = Handler(Looper.getMainLooper())
                 var finished = false
                 var webView: WebView? = null
+                val decor = (context as? Activity)?.window?.decorView as? ViewGroup
 
                 fun complete(result: ExtractedChapter?) {
                     if (finished) return
@@ -52,6 +57,7 @@ object WebViewChapterPreloader {
                     handler.removeCallbacksAndMessages(null)
                     try {
                         webView?.stopLoading()
+                        (webView?.parent as? ViewGroup)?.removeView(webView)
                         webView?.destroy()
                     } catch (_: Throwable) {}
                     webView = null
@@ -59,7 +65,13 @@ object WebViewChapterPreloader {
                 }
 
                 try {
-                    val wv = WebView(context.applicationContext).apply {
+                    val wv = WebView(context).apply {
+                        alpha = 0f
+                        translationX = 20_000f
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        visibility = View.INVISIBLE
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.loadsImagesAutomatically = false
@@ -68,10 +80,19 @@ object WebViewChapterPreloader {
                         settings.userAgentString =
                             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                     }
+                    try {
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                    } catch (_: Throwable) {}
+
+                    // Attach to Activity window so Chromium executes JS & layout at 100% speed!
+                    if (decor != null) {
+                        decor.addView(wv, ViewGroup.LayoutParams(900, 1400))
+                    }
                     webView = wv
 
                     var pollCount = 0
-                    val maxPolls = 18 // 18 * 450ms ≈ 8s after page finish for SPA hydration
+                    val maxPolls = 20 // 20 * 450ms ≈ 9s after page finish
 
                     fun pollExtract(loadedUrl: String) {
                         if (finished) return
@@ -79,7 +100,7 @@ object WebViewChapterPreloader {
                             if (finished) return@evaluateJavascript
                             val parsed = ContentExtractor.parseJsResult(raw, loadedUrl, chapterNum)
                             val totalChars = parsed?.sentences?.sumOf { it.length } ?: 0
-                            if (parsed != null && parsed.sentences.size >= 3 && totalChars >= 180) {
+                            if (parsed != null && parsed.sentences.size >= 2 && totalChars >= 120) {
                                 complete(parsed)
                             } else if (pollCount < maxPolls) {
                                 pollCount++
@@ -97,7 +118,7 @@ object WebViewChapterPreloader {
                             if (finished || startedPolling) return
                             startedPolling = true
                             val finalUrl = loadedUrl ?: url
-                            handler.postDelayed({ pollExtract(finalUrl) }, 900L)
+                            handler.postDelayed({ pollExtract(finalUrl) }, 750L)
                         }
 
                         override fun onReceivedError(

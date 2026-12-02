@@ -28,10 +28,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private var sentences: List<String> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var currentTitle: String = "Novelxplin Aufi"
+    private var currentTitle: String = "ANE"
     private var currentLangCode: String = "en"
     private var sleepEndAtMs: Long = 0L
     private var sleepAfterChapter: Boolean = false
+    private var pendingPlayIndex: Int? = null
+    private var resumeOnFocusGain = false
+    private var consecutiveErrors = 0
 
     private val _currentIndex = MutableStateFlow(0)
     val currentIndex: StateFlow<Int> = _currentIndex
@@ -84,7 +87,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             TextToSpeech(appCtx, this)
         }
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NovelxplinAufi::TtsWakeLock").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ANE::TtsWakeLock").apply {
             setReferenceCounted(false)
         }
     }
@@ -118,6 +121,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+                consecutiveErrors = 0
                 _wordRange.value = null
             }
 
@@ -132,6 +136,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 if (utteranceId == "preview") return
                 val doneIdx = utteranceId?.toIntOrNull() ?: return
                 if (!_isPlaying.value) return
+                // Ignore late callbacks from an utterance that was already flushed (skip / seek)
+                if (doneIdx != _currentIndex.value) return
                 _wordRange.value = null
                 val next = doneIdx + 1
                 if (next < sentences.size) {
@@ -154,13 +160,35 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                if (utteranceId == "preview") return
-                _wordRange.value = null
-                _isPlaying.value = false
-                releaseWakeLock()
-                abandonAudioFocus()
+                handleUtteranceError(utteranceId)
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                handleUtteranceError(utteranceId)
             }
         })
+
+        // play() may have been requested before the engine finished initialising
+        pendingPlayIndex?.let { idx ->
+            pendingPlayIndex = null
+            mainHandler.post { play(idx) }
+        }
+    }
+
+    // One bad sentence must not kill the whole chapter: skip it, but give up after repeated failures
+    private fun handleUtteranceError(utteranceId: String?) {
+        if (utteranceId == "preview") return
+        _wordRange.value = null
+        val idx = utteranceId?.toIntOrNull()
+        consecutiveErrors++
+        if (_isPlaying.value && idx != null && idx == _currentIndex.value && consecutiveErrors <= 3 && idx + 1 < sentences.size) {
+            _currentIndex.value = idx + 1
+            mainHandler.post { if (_isPlaying.value) speakCurrent() }
+        } else {
+            _isPlaying.value = false
+            releaseWakeLock()
+            abandonAudioFocus()
+        }
     }
 
     fun setLanguageForCode(langCode: String) {
@@ -232,10 +260,10 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     fun previewVoice(voice: Voice, langCode: String) {
         val sample = when (langCode.lowercase(Locale.ROOT)) {
-            "hi" -> "नमस्ते, यह नॉवेलएक्सप्लिन ऑफी की हाई-क्वालिटी आवाज़ है।"
+            "hi" -> "नमस्ते, यह ए एन ई की हाई-क्वालिटी आवाज़ है।"
             "bn" -> "নমস্কার, এটি নভেলএক্সপ্লিন ভয়েসের একটি নমুনা।"
             "mr" -> "नमस्कार, हा नॉवेलएक्सप्लिन आवाजाचा नमुना आहे."
-            else -> "Hello, this is a studio voice preview for Novelxplin Aufi."
+            else -> "Hello, this is a studio voice preview for ANE."
         }
         try {
             if (_isPlaying.value) pause()
@@ -248,14 +276,18 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     fun loadChapter(title: String, newSentences: List<String>, startIndex: Int = 0) {
         stopInternal(stopNotif = false)
-        currentTitle = title.ifBlank { "Novelxplin Aufi" }
+        currentTitle = title.ifBlank { "ANE" }
         sentences = newSentences
         _currentIndex.value = startIndex.coerceIn(0, (newSentences.size - 1).coerceAtLeast(0))
         _wordRange.value = null
     }
 
     fun play(fromIndex: Int = _currentIndex.value) {
-        if (!isReady || sentences.isEmpty()) return
+        if (!isReady) {
+            pendingPlayIndex = fromIndex
+            return
+        }
+        if (sentences.isEmpty()) return
         _currentIndex.value = fromIndex.coerceIn(0, sentences.size - 1)
         _isPlaying.value = true
         requestAudioFocus()
@@ -263,17 +295,36 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         speakCurrent()
     }
 
-    fun pause() {
+    fun pause(updateNotification: Boolean = true) {
+        pendingPlayIndex = null
+        resumeOnFocusGain = false
         _isPlaying.value = false
         _wordRange.value = null
         try { tts?.stop() } catch (_: Throwable) {}
         releaseWakeLock()
         abandonAudioFocus()
+        if (updateNotification) {
+            AudioPlaybackService.updateNotification(
+                appCtx,
+                currentTitle,
+                "Paused • Line ${_currentIndex.value + 1}/${sentences.size.coerceAtLeast(1)}",
+                false
+            )
+        }
+    }
+
+    // Transient focus loss (call, notification): stop speaking but KEEP the focus request,
+    // otherwise Android never tells us when focus comes back and we could not auto-resume.
+    private fun suspendForFocusLoss() {
+        if (!_isPlaying.value) return
+        _isPlaying.value = false
+        _wordRange.value = null
+        try { tts?.stop() } catch (_: Throwable) {}
+        releaseWakeLock()
+        resumeOnFocusGain = true
         AudioPlaybackService.updateNotification(
-            appCtx,
-            currentTitle,
-            "Paused • Line ${_currentIndex.value + 1}/${sentences.size.coerceAtLeast(1)}",
-            false
+            appCtx, currentTitle,
+            "Paused • Line ${_currentIndex.value + 1}/${sentences.size.coerceAtLeast(1)}", false
         )
     }
 
@@ -282,6 +333,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun stopInternal(stopNotif: Boolean) {
+        pendingPlayIndex = null
+        resumeOnFocusGain = false
         _isPlaying.value = false
         _wordRange.value = null
         try { tts?.stop() } catch (_: Throwable) {}
@@ -352,7 +405,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, idx.toString())
+            val rc = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, idx.toString())
+            if (rc == TextToSpeech.ERROR) {
+                handleUtteranceError(idx.toString())
+                return
+            }
             AudioPlaybackService.updateNotification(
                 appCtx,
                 currentTitle,
@@ -373,8 +430,22 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                             .build()
                     )
                     .setOnAudioFocusChangeListener { change ->
-                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                            if (_isPlaying.value) pause()
+                        when (change) {
+                            AudioManager.AUDIOFOCUS_LOSS -> {
+                                if (_isPlaying.value) mainHandler.post { pause() }
+                            }
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                if (_isPlaying.value) {
+                                    mainHandler.post { suspendForFocusLoss() }
+                                }
+                            }
+                            AudioManager.AUDIOFOCUS_GAIN -> {
+                                if (resumeOnFocusGain) {
+                                    resumeOnFocusGain = false
+                                    mainHandler.post { play() }
+                                }
+                            }
                         }
                     }
                     .build()

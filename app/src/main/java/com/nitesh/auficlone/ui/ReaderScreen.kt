@@ -191,6 +191,35 @@ fun AufiReaderScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                // 1-Tap Jump to Source Website / Chapter Page
+                val srcUrl = activeChapter.sourceUrl
+                if (!srcUrl.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.cardBg)
+                            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+                            .clickable { onViewWebPage(srcUrl) }
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Language,
+                                contentDescription = "Open Source Website",
+                                tint = AufiOrange,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Web",
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
                 // Quick Translate Pill
                 Box(
                     modifier = Modifier

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AufiClone"
+rootProject.name = "ANE"
 include(":app")
