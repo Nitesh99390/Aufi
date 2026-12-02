@@ -7,8 +7,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.OpenableColumns
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -22,10 +20,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,7 +32,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,215 +39,360 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.nitesh.auficlone.media.MediaNotificationHelper
+import com.nitesh.auficlone.data.LibraryEntry
+import com.nitesh.auficlone.data.LibraryStore
+import com.nitesh.auficlone.data.ReaderThemeMode
 import com.nitesh.auficlone.parser.ContentExtractor
 import com.nitesh.auficlone.parser.ExtractedChapter
-import com.nitesh.auficlone.translate.TranslationManager
+import com.nitesh.auficlone.translate.NovelTranslator
 import com.nitesh.auficlone.tts.TtsManager
-import com.nitesh.auficlone.tts.VoiceOption
+import com.nitesh.auficlone.ui.AufiReaderScreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
 
-private val NavyBg = Color(0xFF0E1422)
-private val CardBg = Color(0xFF192236)
-private val SurfaceElevated = Color(0xFF222D45)
-private val AufiOrange = Color(0xFFF25C2A)
-private val HighlightBg = Color(0xFF3A231D)
-private val TextPrimary = Color(0xFFF3F4F6)
-private val TextMuted = Color(0xFF9CA3AF)
+private val ObsidianBg = Color(0xFF0B0E14)
+private val ObsidianCard = Color(0xFF11151E)
+private val ObsidianBorder = Color(0xFF222938)
+private val AufiOrange = Color(0xFFE05A2B)
+private val AufiOrangeDeep = Color(0xFFC84116)
+private val TextPrimary = Color(0xFFF4F6FA)
+private val TextMuted = Color(0xFF8B95A7)
 
-enum class Screen { HOME, BROWSER, READER }
+enum class AppScreen { HOME, LIBRARY, SETTINGS, BROWSER, READER }
 
 class MainActivity : ComponentActivity() {
     private lateinit var ttsManager: TtsManager
-    private lateinit var mediaHelper: MediaNotificationHelper
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ttsManager = TtsManager(this)
-        mediaHelper = MediaNotificationHelper(
-            context = this,
-            onPlayPause = {
-                if (ttsManager.isPlaying.value) ttsManager.pause() else ttsManager.play()
-            },
-            onPrev = { ttsManager.skipBy(-1) },
-            onNext = { ttsManager.skipBy(1) }
-        )
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
             }
         }
-
+        ttsManager = TtsManager(this)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    background = NavyBg,
-                    surface = CardBg,
+                    background = ObsidianBg,
+                    surface = ObsidianCard,
+                    surfaceContainer = ObsidianCard,
                     primary = AufiOrange,
+                    primaryContainer = Color(0xFF2B1811),
+                    onPrimaryContainer = Color(0xFFFFB899),
+                    outline = Color(0xFF2E384D),
+                    outlineVariant = ObsidianBorder,
                     onBackground = TextPrimary,
-                    onSurface = TextPrimary
+                    onSurface = TextPrimary,
+                    onSurfaceVariant = TextMuted
                 )
             ) {
-                AufiCloneApp(ttsManager, mediaHelper)
+                NovelxplinAufiApp(ttsManager)
             }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        mediaHelper.release()
         ttsManager.shutdown()
     }
 }
 
 @Composable
-fun AufiCloneApp(ttsManager: TtsManager, mediaHelper: MediaNotificationHelper) {
+fun NovelxplinAufiApp(ttsManager: TtsManager) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var currentScreen by remember { mutableStateOf(Screen.HOME) }
-    var browserUrl by remember { mutableStateOf("https://www.google.com") }
+    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
+    var browserUrl by remember { mutableStateOf("https://wtr-lab.com") }
 
-    // Preloaded 10-chapter queue
-    val chapterQueue = remember { mutableStateListOf<ExtractedChapter>() }
+    // Persistent Library & Reader Preferences
+    var library by remember { mutableStateOf(LibraryStore.getEntries(context)) }
+    var themeMode by remember { mutableStateOf(LibraryStore.getTheme(context)) }
+    var fontSizeSp by remember { mutableFloatStateOf(LibraryStore.getFontSize(context)) }
+    var autoAdvance by remember { mutableStateOf(LibraryStore.getAutoAdvance(context)) }
+    var autoPlay by remember { mutableStateOf(LibraryStore.getAutoPlay(context)) }
+    var translateLang by remember { mutableStateOf(LibraryStore.getTranslateLang(context)) }
+
+    // Active Book / Chapters / Translation State
+    var activeBookId by remember { mutableStateOf("") }
+    var activeBookTitle by remember { mutableStateOf("") }
+    var chapters by remember { mutableStateOf<List<ExtractedChapter>>(emptyList()) }
     var activeChapterIdx by remember { mutableIntStateOf(0) }
-    var autoAdvance by remember { mutableStateOf(true) }
-
-    // Translation state per chapter (stores translated sentences if active)
-    var translatedSentences by remember { mutableStateOf<List<String>?>(null) }
+    var displayedSentences by remember { mutableStateOf<List<String>>(emptyList()) }
     var isTranslating by remember { mutableStateOf(false) }
-    var translateStatus by remember { mutableStateOf("") }
-    var activeTargetLang by remember { mutableStateOf<String?>(null) }
-
-    // Headless preloader URL state
-    var preloadTargetUrl by remember { mutableStateOf<String?>(null) }
     var isPreloading by remember { mutableStateOf(false) }
+    var preloadJob by remember { mutableStateOf<Job?>(null) }
 
     val isPlaying by ttsManager.isPlaying.collectAsState()
     val currentSentenceIdx by ttsManager.currentIndex.collectAsState()
+    val wordRange by ttsManager.wordRange.collectAsState()
     val speechRate by ttsManager.speechRate.collectAsState()
-    val availableVoices by ttsManager.availableVoices.collectAsState()
-    val selectedVoiceName by ttsManager.selectedVoiceName.collectAsState()
+    val sleepLabel by ttsManager.sleepLabel.collectAsState()
 
-    val activeChapter = chapterQueue.getOrNull(activeChapterIdx)
-    val displaySentences = translatedSentences ?: activeChapter?.sentences.orEmpty()
+    LaunchedEffect(translateLang) {
+        ttsManager.setLanguageForCode(translateLang)
+    }
 
-    // Keep media notification synced
-    LaunchedEffect(activeChapter, isPlaying, currentSentenceIdx) {
-        if (activeChapter != null) {
-            val total = displaySentences.size.coerceAtLeast(1)
-            mediaHelper.updateNotification(
-                title = activeChapter.title,
-                subtitle = "Sentence ${currentSentenceIdx + 1} / $total",
-                isPlaying = isPlaying
+    // Load a chapter into TTS + translate if needed + start playing
+    fun activateChapter(
+        bookId: String,
+        bookTitle: String,
+        chapterList: List<ExtractedChapter>,
+        chIdx: Int,
+        startSentence: Int = 0,
+        shouldAutoPlay: Boolean = autoPlay
+    ) {
+        val ch = chapterList.getOrNull(chIdx) ?: return
+        activeBookId = bookId
+        activeBookTitle = bookTitle
+        chapters = chapterList
+        activeChapterIdx = chIdx
+
+        scope.launch {
+            val lang = translateLang
+            val sentences = if (lang != "off") {
+                isTranslating = true
+                displayedSentences = ch.sentences
+                val tr = NovelTranslator.translateSentences(ch.sentences, lang)
+                isTranslating = false
+                tr
+            } else {
+                ch.sentences
+            }
+            displayedSentences = sentences
+            ttsManager.setLanguageForCode(lang)
+            ttsManager.loadChapter(ch.title, sentences, startSentence)
+            LibraryStore.updateProgress(
+                context, bookId, chIdx, chapterList.size,
+                startSentence, sentences.size, ch.sourceUrl
             )
-        }
-    }
-
-    fun playChapterAt(index: Int) {
-        val ch = chapterQueue.getOrNull(index) ?: return
-        activeChapterIdx = index
-        translatedSentences = null
-        activeTargetLang = null
-        ttsManager.loadChapter(ch.sentences, 0)
-        ttsManager.play(0)
-        currentScreen = Screen.READER
-
-        // Trigger preloader if queue has room (< 10)
-        val lastNext = chapterQueue.lastOrNull()?.nextUrl
-        if (chapterQueue.size < 10 && lastNext != null && !isPreloading) {
-            preloadTargetUrl = lastNext
-        }
-    }
-
-    // Auto-advance when chapter finishes
-    DisposableEffect(ttsManager, autoAdvance, chapterQueue.size, activeChapterIdx) {
-        ttsManager.onChapterComplete = {
-            if (autoAdvance && activeChapterIdx + 1 < chapterQueue.size) {
-                Handler(Looper.getMainLooper()).post {
-                    playChapterAt(activeChapterIdx + 1)
+            library = LibraryStore.getEntries(context)
+            if (shouldAutoPlay) {
+                ttsManager.play(startSentence)
+            }
+            // Background translate next chapter ahead so transitions are instant!
+            val nextCh = chapterList.getOrNull(chIdx + 1)
+            if (lang != "off" && nextCh != null) {
+                launch(Dispatchers.IO) {
+                    NovelTranslator.translateSentences(nextCh.sentences, lang)
                 }
             }
         }
-        onDispose { ttsManager.onChapterComplete = null }
     }
 
-    // Hidden Background WebView for automatic 10-chapter preloading
-    if (preloadTargetUrl != null) {
-        HiddenChapterPreloader(
-            url = preloadTargetUrl!!,
-            onExtracted = { nextChapter ->
-                if (nextChapter != null && chapterQueue.none { it.sourceUrl == nextChapter.sourceUrl }) {
-                    chapterQueue.add(nextChapter)
+    // Background 10-chapter preloader for Web Novels (exact Aufi 17535.jpg/17536.jpg behavior!)
+    fun startWebPreload(initialChapter: ExtractedChapter, bookId: String) {
+        preloadJob?.cancel()
+        preloadJob = scope.launch(Dispatchers.IO) {
+            isPreloading = true
+            var cursor = initialChapter
+            val loaded = mutableListOf(initialChapter)
+            val visited = HashSet<String>().apply { initialChapter.sourceUrl?.let { add(it) } }
+
+            while (loaded.size < 10) {
+                val nextUrl = cursor.nextUrl ?: break
+                if (visited.contains(nextUrl)) break
+                visited.add(nextUrl)
+                val fetched = ContentExtractor.fetchChapterFromUrl(nextUrl, loaded.size + 1) ?: break
+                loaded.add(fetched)
+                cursor = fetched
+                val snapshot = loaded.toList()
+                withContext(Dispatchers.Main) {
+                    if (activeBookId == bookId) {
+                        chapters = snapshot
+                        LibraryStore.updateProgress(
+                            context, bookId, activeChapterIdx, snapshot.size,
+                            ttsManager.currentIndex.value, displayedSentences.size.coerceAtLeast(1)
+                        )
+                        library = LibraryStore.getEntries(context)
+                    }
                 }
-                val canLoadMore = chapterQueue.size < 10 && nextChapter?.nextUrl != null &&
-                    chapterQueue.none { it.sourceUrl == nextChapter.nextUrl }
-                if (canLoadMore) {
-                    preloadTargetUrl = nextChapter?.nextUrl
-                } else {
-                    preloadTargetUrl = null
-                    isPreloading = false
+                // Warm translation cache for next chapter if Hindi/other translation is ON
+                if (translateLang != "off" && loaded.size <= 3) {
+                    NovelTranslator.translateSentences(fetched.sentences, translateLang)
                 }
-            },
-            onLoadingState = { isPreloading = it }
-        )
+            }
+            isPreloading = false
+        }
+    }
+
+    // Wire TTS progress saving + auto-advance when chapter finishes
+    DisposableEffect(activeBookId, chapters, activeChapterIdx, autoAdvance) {
+        ttsManager.onProgressSaved = { sIdx, total ->
+            if (activeBookId.isNotBlank()) {
+                LibraryStore.updateProgress(
+                    context, activeBookId, activeChapterIdx, chapters.size.coerceAtLeast(1), sIdx, total
+                )
+            }
+        }
+        ttsManager.onChapterComplete = {
+            if (autoAdvance && activeChapterIdx + 1 < chapters.size) {
+                activateChapter(activeBookId, activeBookTitle, chapters, activeChapterIdx + 1, 0, shouldAutoPlay = true)
+            }
+        }
+        onDispose {}
+    }
+
+    fun openLocalUri(uri: Uri, fileName: String) {
+        scope.launch {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Throwable) {}
+            val parsedChapters = withContext(Dispatchers.IO) {
+                ContentExtractor.readLocalBookChapters(context, uri, fileName)
+            }
+            if (parsedChapters.isEmpty()) {
+                Toast.makeText(context, "Could not extract readable text from file", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val cleanBookTitle = fileName.substringBeforeLast('.')
+            val bookId = LibraryStore.normalizeBookKey(cleanBookTitle)
+            // Universal Exact Resume: detect if user already listened to this same file anywhere!
+            val prev = LibraryStore.findByNormalizedTitle(context, cleanBookTitle)
+            val resumeCh = (prev?.chapterIndex ?: 0).coerceIn(0, parsedChapters.lastIndex)
+            val resumeLine = if (prev != null && resumeCh == prev.chapterIndex) prev.sentenceIndex else 0
+
+            library = LibraryStore.upsertEntry(
+                context,
+                LibraryEntry(
+                    id = bookId,
+                    title = cleanBookTitle,
+                    sourceLabel = if (fileName.endsWith(".epub", true)) "EPUB" else "TXT",
+                    sourceUrl = null,
+                    localUri = uri.toString(),
+                    isLocal = true,
+                    chapterIndex = resumeCh,
+                    totalChapters = parsedChapters.size,
+                    sentenceIndex = resumeLine,
+                    totalSentences = parsedChapters[resumeCh].sentences.size
+                )
+            )
+            currentScreen = AppScreen.READER
+            activateChapter(bookId, cleanBookTitle, parsedChapters, resumeCh, resumeLine, shouldAutoPlay = autoPlay)
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            scope.launch {
-                val fileName = getFileName(context, uri)
-                val chapter = withContext(Dispatchers.IO) {
-                    ContentExtractor.readLocalFile(context, uri, fileName)
-                }
-                if (chapter != null) {
-                    chapterQueue.clear()
-                    chapterQueue.add(chapter)
-                    playChapterAt(0)
-                } else {
-                    Toast.makeText(context, "Could not read text from file", Toast.LENGTH_SHORT).show()
-                }
-            }
+            val fileName = getFileName(context, uri)
+            openLocalUri(uri, fileName)
         }
     }
 
     fun openInBrowser(input: String) {
         val trimmed = input.trim()
         browserUrl = when {
-            trimmed.isEmpty() -> "https://www.google.com"
+            trimmed.isEmpty() -> "https://wtr-lab.com"
             trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
             trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
             else -> "https://www.google.com/search?q=${Uri.encode(trimmed)}"
         }
-        currentScreen = Screen.BROWSER
+        currentScreen = AppScreen.BROWSER
     }
 
+    fun openLibraryEntry(entry: LibraryEntry) {
+        if (entry.isLocal && !entry.localUri.isNullOrBlank()) {
+            openLocalUri(Uri.parse(entry.localUri), "${entry.title}.${entry.sourceLabel.lowercase()}")
+        } else if (!entry.sourceUrl.isNullOrBlank()) {
+            scope.launch {
+                Toast.makeText(context, "Loading ${entry.title}...", Toast.LENGTH_SHORT).show()
+                val ch = withContext(Dispatchers.IO) {
+                    ContentExtractor.fetchChapterFromUrl(entry.sourceUrl, entry.chapterIndex + 1)
+                }
+                if (ch != null) {
+                    currentScreen = AppScreen.READER
+                    activateChapter(entry.id, entry.title, listOf(ch), 0, entry.sentenceIndex, shouldAutoPlay = autoPlay)
+                    startWebPreload(ch, entry.id)
+                } else {
+                    openInBrowser(entry.sourceUrl)
+                }
+            }
+        }
+    }
+
+    val showBottomChrome = currentScreen == AppScreen.HOME || currentScreen == AppScreen.LIBRARY || currentScreen == AppScreen.SETTINGS
+
     Scaffold(
-        containerColor = NavyBg,
+        containerColor = ObsidianBg,
         bottomBar = {
-            if (activeChapter != null && currentScreen != Screen.READER) {
-                MiniPlayerBar(
-                    title = activeChapter.title,
-                    progressText = "${currentSentenceIdx + 1}/${displaySentences.size}",
-                    isPlaying = isPlaying,
-                    onTogglePlay = { if (isPlaying) ttsManager.pause() else ttsManager.play() },
-                    onOpenReader = { currentScreen = Screen.READER }
-                )
+            if (showBottomChrome) {
+                Column {
+                    if (chapters.isNotEmpty()) {
+                        AufiMiniPlayerBar(
+                            title = chapters.getOrNull(activeChapterIdx)?.title ?: activeBookTitle,
+                            subtitle = "Line ${currentSentenceIdx + 1}/${displayedSentences.size.coerceAtLeast(1)} • ${"%.1f".format(speechRate)}x",
+                            isPlaying = isPlaying,
+                            onTogglePlay = { if (isPlaying) ttsManager.pause() else ttsManager.play() },
+                            onOpenReader = { currentScreen = AppScreen.READER }
+                        )
+                    }
+                    NavigationBar(
+                        containerColor = ObsidianCard,
+                        tonalElevation = 0.dp
+                    ) {
+                        NavigationBarItem(
+                            selected = currentScreen == AppScreen.HOME,
+                            onClick = { currentScreen = AppScreen.HOME },
+                            icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
+                            label = { Text("Home") },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AufiOrange,
+                                selectedTextColor = AufiOrange,
+                                indicatorColor = Color(0xFF2B1811),
+                                unselectedIconColor = TextMuted,
+                                unselectedTextColor = TextMuted
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = currentScreen == AppScreen.LIBRARY,
+                            onClick = {
+                                library = LibraryStore.getEntries(context)
+                                currentScreen = AppScreen.LIBRARY
+                            },
+                            icon = { Icon(Icons.Default.LibraryBooks, contentDescription = "Library") },
+                            label = { Text("Library") },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AufiOrange,
+                                selectedTextColor = AufiOrange,
+                                indicatorColor = Color(0xFF2B1811),
+                                unselectedIconColor = TextMuted,
+                                unselectedTextColor = TextMuted
+                            )
+                        )
+                        NavigationBarItem(
+                            selected = currentScreen == AppScreen.SETTINGS,
+                            onClick = { currentScreen = AppScreen.SETTINGS },
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                            label = { Text("Settings") },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AufiOrange,
+                                selectedTextColor = AufiOrange,
+                                indicatorColor = Color(0xFF2B1811),
+                                unselectedIconColor = TextMuted,
+                                unselectedTextColor = TextMuted
+                            )
+                        )
+                    }
+                }
             }
         }
     ) { innerPadding ->
@@ -259,164 +402,159 @@ fun AufiCloneApp(ttsManager: TtsManager, mediaHelper: MediaNotificationHelper) {
                 .padding(innerPadding)
         ) {
             when (currentScreen) {
-                Screen.HOME -> HomeScreen(
+                AppScreen.HOME -> AufiHomeScreen(
+                    continueItems = library.take(5),
+                    translateLang = translateLang,
                     onOpenLink = { openInBrowser(it) },
-                    onPickFile = {
-                        filePicker.launch(arrayOf("text/plain", "application/epub+zip", "*/*"))
-                    }
+                    onPickFile = { filePicker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) },
+                    onOpenEntry = { openLibraryEntry(it) },
+                    onSeeAllLibrary = { currentScreen = AppScreen.LIBRARY }
                 )
 
-                Screen.BROWSER -> InAppBrowserScreen(
+                AppScreen.LIBRARY -> AufiLibraryScreen(
+                    entries = library,
+                    onOpenEntry = { openLibraryEntry(it) },
+                    onToggleFav = { id -> library = LibraryStore.toggleFavorite(context, id) },
+                    onDelete = { id -> library = LibraryStore.deleteEntry(context, id) },
+                    onImportFile = { filePicker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) }
+                )
+
+                AppScreen.SETTINGS -> AufiSettingsScreen(
+                    themeMode = themeMode,
+                    translateLang = translateLang,
+                    autoAdvance = autoAdvance,
+                    autoPlay = autoPlay,
+                    fontSizeSp = fontSizeSp,
+                    onChangeTheme = { themeMode = it; LibraryStore.setTheme(context, it) },
+                    onChangeLang = { translateLang = it; LibraryStore.setTranslateLang(context, it) },
+                    onToggleAutoAdvance = { autoAdvance = it; LibraryStore.setAutoAdvance(context, it) },
+                    onToggleAutoPlay = { autoPlay = it; LibraryStore.setAutoPlay(context, it) },
+                    onChangeFontSize = { fontSizeSp = it; LibraryStore.setFontSize(context, it) }
+                )
+
+                AppScreen.BROWSER -> AufiBrowserScreen(
                     initialUrl = browserUrl,
-                    onClose = { currentScreen = Screen.HOME },
-                    onExtractChapter = { chapter ->
-                        chapterQueue.clear()
-                        chapterQueue.add(chapter)
-                        playChapterAt(0)
-                        if (chapter.nextUrl != null) {
-                            preloadTargetUrl = chapter.nextUrl
-                        }
+                    translateLang = translateLang,
+                    onClose = { currentScreen = AppScreen.HOME },
+                    onExtractChapter = { ch ->
+                        val bookId = LibraryStore.normalizeBookKey(ch.title)
+                        val prev = LibraryStore.findByNormalizedTitle(context, ch.title)
+                        val resumeLine = prev?.sentenceIndex ?: 0
+                        library = LibraryStore.upsertEntry(
+                            context,
+                            LibraryEntry(
+                                id = bookId,
+                                title = ch.title,
+                                sourceLabel = ContentExtractor.extractHost(ch.sourceUrl),
+                                sourceUrl = ch.sourceUrl,
+                                localUri = null,
+                                isLocal = false,
+                                chapterIndex = 0,
+                                totalChapters = 1,
+                                sentenceIndex = resumeLine,
+                                totalSentences = ch.sentences.size
+                            )
+                        )
+                        currentScreen = AppScreen.READER
+                        activateChapter(bookId, ch.title, listOf(ch), 0, resumeLine, shouldAutoPlay = true)
+                        startWebPreload(ch, bookId)
                     }
                 )
 
-                Screen.READER -> ReaderPlayerScreen(
-                    chapter = activeChapter,
-                    sentences = displaySentences,
-                    currentIdx = currentSentenceIdx,
+                AppScreen.READER -> AufiReaderScreen(
+                    bookTitle = activeBookTitle,
+                    chapters = chapters,
+                    activeChapterIdx = activeChapterIdx,
+                    displayedSentences = displayedSentences,
+                    isTranslating = isTranslating,
+                    isPreloading = isPreloading,
+                    translateLang = translateLang,
+                    currentSentenceIdx = currentSentenceIdx,
+                    wordRange = wordRange,
                     isPlaying = isPlaying,
                     speechRate = speechRate,
-                    chapterQueue = chapterQueue,
-                    activeChapterIdx = activeChapterIdx,
-                    isPreloading = isPreloading,
+                    sleepLabel = sleepLabel,
+                    themeMode = themeMode,
+                    fontSizeSp = fontSizeSp,
                     autoAdvance = autoAdvance,
-                    availableVoices = availableVoices,
-                    selectedVoiceName = selectedVoiceName,
-                    isTranslating = isTranslating,
-                    translateStatus = translateStatus,
-                    activeTargetLang = activeTargetLang,
-                    onBack = { currentScreen = Screen.HOME },
-                    onSentenceClick = { idx -> ttsManager.play(idx) },
-                    onTogglePlay = { if (isPlaying) ttsManager.pause() else ttsManager.play() },
-                    onSeek = { idx -> ttsManager.seekTo(idx) },
-                    onSkipBy = { delta -> ttsManager.skipBy(delta) },
-                    onChangeRate = { newRate -> ttsManager.setRate(newRate) },
-                    onSelectChapter = { idx -> playChapterAt(idx) },
-                    onToggleAutoAdvance = { autoAdvance = it },
-                    onSelectVoice = { voice -> ttsManager.selectVoice(voice) },
-                    onRefreshVoices = { ttsManager.refreshVoices() },
-                    onTranslate = { sourceCode, targetCode ->
-                        val baseSentences = activeChapter?.sentences ?: return@ReaderPlayerScreen
-                        if (targetCode == null) {
-                            translatedSentences = null
-                            activeTargetLang = null
-                            ttsManager.loadChapter(baseSentences, currentSentenceIdx)
-                            if (isPlaying) ttsManager.play(currentSentenceIdx)
-                        } else {
-                            scope.launch {
-                                isTranslating = true
-                                val out = TranslationManager.translateSentences(
-                                    sentences = baseSentences,
-                                    sourceCode = sourceCode,
-                                    targetCode = targetCode,
-                                    onStatus = { translateStatus = it }
-                                )
-                                isTranslating = false
-                                if (out != null) {
-                                    translatedSentences = out
-                                    activeTargetLang = targetCode
-                                    ttsManager.selectLanguageByCode(targetCode)
-                                    val resumeIdx = currentSentenceIdx.coerceIn(0, out.size - 1)
-                                    ttsManager.loadChapter(out, resumeIdx)
-                                    ttsManager.play(resumeIdx)
-                                } else {
-                                    Toast.makeText(context, translateStatus, Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
+                    autoPlay = autoPlay,
+                    ttsManager = ttsManager,
+                    onClose = {
+                        library = LibraryStore.getEntries(context)
+                        currentScreen = AppScreen.HOME
                     },
-                    onNextChapter = {
-                        if (activeChapterIdx + 1 < chapterQueue.size) {
-                            playChapterAt(activeChapterIdx + 1)
-                        } else if (activeChapter?.nextUrl != null) {
-                            openInBrowser(activeChapter.nextUrl)
-                        }
-                    }
+                    onSentenceTap = { idx -> ttsManager.play(idx) },
+                    onTogglePlay = { if (isPlaying) ttsManager.pause() else ttsManager.play() },
+                    onPrevSentence = { ttsManager.skipPrevious() },
+                    onNextSentence = { ttsManager.skipNext() },
+                    onSelectChapter = { idx ->
+                        activateChapter(activeBookId, activeBookTitle, chapters, idx, 0, shouldAutoPlay = autoPlay)
+                    },
+                    onChangeTranslateLang = { newLang ->
+                        translateLang = newLang
+                        LibraryStore.setTranslateLang(context, newLang)
+                        activateChapter(
+                            activeBookId, activeBookTitle, chapters, activeChapterIdx,
+                            currentSentenceIdx, shouldAutoPlay = isPlaying
+                        )
+                    },
+                    onChangeRate = { ttsManager.setRate(it) },
+                    onChangeTheme = { themeMode = it; LibraryStore.setTheme(context, it) },
+                    onChangeFontSize = { fontSizeSp = it; LibraryStore.setFontSize(context, it) },
+                    onToggleAutoAdvance = { autoAdvance = it; LibraryStore.setAutoAdvance(context, it) },
+                    onToggleAutoPlay = { autoPlay = it; LibraryStore.setAutoPlay(context, it) },
+                    onViewWebPage = { url -> openInBrowser(url) },
+                    onLoadNextWebChapter = { nextUrl -> openInBrowser(nextUrl) }
                 )
             }
         }
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun HiddenChapterPreloader(
-    url: String,
-    onExtracted: (ExtractedChapter?) -> Unit,
-    onLoadingState: (Boolean) -> Unit
-) {
-    val handler = remember { Handler(Looper.getMainLooper()) }
-    var lastLoadedUrl by remember { mutableStateOf("") }
-
-    AndroidView(
-        factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                        if (finishedUrl == null || finishedUrl == lastLoadedUrl) return
-                        lastLoadedUrl = finishedUrl
-                        handler.postDelayed({
-                            view?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
-                                val ch = ContentExtractor.parseJsResult(result, finishedUrl)
-                                onExtracted(ch)
-                            }
-                        }, 1600L)
-                    }
-                }
-            }
-        },
-        update = { webView ->
-            if (url != lastLoadedUrl) {
-                onLoadingState(true)
-                webView.loadUrl(url)
-            }
-        },
-        modifier = Modifier.size(1.dp)
-    )
-}
-
-@Composable
-fun HomeScreen(
+fun AufiHomeScreen(
+    continueItems: List<LibraryEntry>,
+    translateLang: String,
     onOpenLink: (String) -> Unit,
-    onPickFile: () -> Unit
+    onPickFile: () -> Unit,
+    onOpenEntry: (LibraryEntry) -> Unit,
+    onSeeAllLibrary: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp)
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+        modifier = Modifier.fillMaxSize()
     ) {
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = "What to listen to today?",
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-            color = TextPrimary
-        )
-        Spacer(modifier = Modifier.height(18.dp))
+        item {
+            Text(
+                text = buildAnnotatedString {
+                    append("What to listen to ")
+                    withStyle(SpanStyle(color = AufiOrange)) { append("today?") }
+                },
+                fontSize = 27.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = TextPrimary
+            )
+        }
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = CardBg),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
+        // Aufi-style Paste Link / Search Hero Card
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(20.dp))
+                    .padding(16.dp)
+            ) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     placeholder = { Text("Paste a chapter link or search", color = TextMuted) },
+                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null, tint = TextMuted) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { onOpenLink(query) }),
@@ -425,64 +563,437 @@ fun HomeScreen(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
-                    onClick = { onOpenLink(query) },
-                    colors = ButtonDefaults.buttonColors(containerColor = AufiOrange),
-                    shape = RoundedCornerShape(24.dp),
+                    onClick = {
+                        if (query.isBlank()) {
+                            val clip = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clip.startsWith("http")) onOpenLink(clip)
+                            else onOpenLink("https://wtr-lab.com")
+                        } else {
+                            onOpenLink(query)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AufiOrangeDeep),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
                 ) {
-                    Icon(Icons.Default.Headphones, contentDescription = null)
+                    Icon(
+                        imageVector = if (query.isBlank()) Icons.Default.ContentPaste else Icons.Default.Headphones,
+                        contentDescription = null,
+                        tint = Color.White
+                    )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Open in Browser & Listen", fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                TextButton(
-                    onClick = onPickFile,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
                     Text(
-                        text = "or open an EPUB / TXT file",
+                        text = if (query.isBlank()) "Paste link / Open WTR-LAB" else "Listen now",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPickFile() }
+                        .padding(vertical = 6.dp)
+                ) {
+                    Text("or ", color = TextMuted, fontSize = 13.5.sp)
+                    Text(
+                        text = "open an EPUB, TXT file",
                         color = AufiOrange,
-                        fontSize = 14.sp
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp
                     )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
-        Text("Quick Sites", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-        Spacer(modifier = Modifier.height(10.dp))
+        // "You read often" Quick Site Chips (Aufi 17523.mp4 style!)
+        item {
+            Column {
+                Text("You read often", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    listOf(
+                        "wtr-lab.com" to "https://wtr-lab.com",
+                        "novelfire.net" to "https://novelfire.net",
+                        "novelbin.com" to "https://novelbin.com",
+                        "royalroad.com" to "https://www.royalroad.com",
+                        "google.com" to "https://www.google.com"
+                    ).forEach { (label, url) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(ObsidianCard)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
+                                .clickable { onOpenLink(url) }
+                                .padding(horizontal = 14.dp, vertical = 9.dp)
+                        ) {
+                            Icon(Icons.Default.Public, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            QuickSiteChip("wtr-lab.com") { onOpenLink("https://wtr-lab.com") }
-            QuickSiteChip("google.com") { onOpenLink("https://www.google.com") }
+        // Continue Listening Section
+        if (continueItems.isNotEmpty()) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Continue listening", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = "See all",
+                        color = AufiOrange,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.clickable { onSeeAllLibrary() }
+                    )
+                }
+            }
+            items(continueItems, key = { it.id }) { entry ->
+                LibraryItemCard(
+                    entry = entry,
+                    onClick = { onOpenEntry(entry) },
+                    onToggleFav = null,
+                    onDelete = null
+                )
+            }
+        }
+
+        // Active Translate Badge Info
+        item {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Icon(Icons.Default.Translate, contentDescription = null, tint = AufiOrange)
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text("Auto-Translate Engine", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(
+                        text = "Active: ${NovelTranslator.labelFor(translateLang)} • Switch anytime inside Reader or Settings",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-fun QuickSiteChip(label: String, onClick: () -> Unit) {
-    Surface(
-        color = CardBg,
-        shape = RoundedCornerShape(24.dp),
-        modifier = Modifier.clickable(onClick = onClick)
+fun AufiLibraryScreen(
+    entries: List<LibraryEntry>,
+    onOpenEntry: (LibraryEntry) -> Unit,
+    onToggleFav: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onImportFile: () -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("All") }
+
+    val filtered = remember(entries, search, filter) {
+        entries.filter { e ->
+            val matchText = search.isBlank() || e.title.contains(search, ignoreCase = true) || e.sourceLabel.contains(search, ignoreCase = true)
+            val matchFilter = when (filter) {
+                "Favorites" -> e.isFavorite
+                "Local" -> e.isLocal
+                "Web" -> !e.isLocal
+                else -> true
+            }
+            matchText && matchFilter
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("Library", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
+            FilledTonalButton(
+                onClick = onImportFile,
+                colors = ButtonDefaults.filledTonalButtonColors(containerColor = AufiOrangeDeep, contentColor = Color.White),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Import", fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        OutlinedTextField(
+            value = search,
+            onValueChange = { search = it },
+            placeholder = { Text("Search your books & web novels...", color = TextMuted) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextMuted) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Favorites", "Local", "Web").forEach { tab ->
+                val sel = filter == tab
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (sel) AufiOrange else ObsidianCard)
+                        .border(1.dp, if (sel) AufiOrange else ObsidianBorder, RoundedCornerShape(20.dp))
+                        .clickable { filter = tab }
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                ) {
+                    Text(tab, color = if (sel) Color.White else TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        if (filtered.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("No books yet — open a link or import an EPUB/TXT!", color = TextMuted, fontSize = 14.sp)
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(filtered, key = { it.id }) { entry ->
+                    LibraryItemCard(
+                        entry = entry,
+                        onClick = { onOpenEntry(entry) },
+                        onToggleFav = { onToggleFav(entry.id) },
+                        onDelete = { onDelete(entry.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryItemCard(
+    entry: LibraryEntry,
+    onClick: () -> Unit,
+    onToggleFav: (() -> Unit)?,
+    onDelete: (() -> Unit)?
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(ObsidianCard)
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(50.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF1A2233))
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.Public, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(label, color = TextPrimary, fontSize = 13.sp)
+            Text(
+                text = entry.title.firstOrNull()?.uppercase() ?: "N",
+                color = AufiOrange,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 20.sp
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.title,
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${entry.sourceLabel} • Ch ${entry.chapterIndex + 1}/${entry.totalChapters} • ${entry.progressPercent}%",
+                color = TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xFF212735))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth((entry.progressPercent / 100f).coerceIn(0.04f, 1f))
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(AufiOrange)
+                )
+            }
+        }
+        if (onToggleFav != null) {
+            IconButton(onClick = onToggleFav) {
+                Icon(
+                    imageVector = if (entry.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = "Favorite",
+                    tint = if (entry.isFavorite) AufiOrange else TextMuted
+                )
+            }
+        }
+        if (onDelete != null) {
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = TextMuted)
+            }
+        }
+    }
+}
+
+@Composable
+fun AufiSettingsScreen(
+    themeMode: ReaderThemeMode,
+    translateLang: String,
+    autoAdvance: Boolean,
+    autoPlay: Boolean,
+    fontSizeSp: Float,
+    onChangeTheme: (ReaderThemeMode) -> Unit,
+    onChangeLang: (String) -> Unit,
+    onToggleAutoAdvance: (Boolean) -> Unit,
+    onToggleAutoPlay: (Boolean) -> Unit,
+    onChangeFontSize: (Float) -> Unit
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        item {
+            Text("Settings", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp)
+            ) {
+                Text("Default Translation Language", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    NovelTranslator.LANGUAGES.forEach { lang ->
+                        val sel = lang.code == translateLang
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (sel) AufiOrange else ObsidianBg)
+                                .border(1.dp, if (sel) AufiOrange else ObsidianBorder, RoundedCornerShape(12.dp))
+                                .clickable { onChangeLang(lang.code) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text(lang.label, color = if (sel) Color.White else TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp)
+            ) {
+                Text("Reader Theme", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ReaderThemeMode.entries.forEach { m ->
+                        val sel = m == themeMode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (sel) AufiOrange else ObsidianBg)
+                                .border(1.dp, if (sel) AufiOrange else ObsidianBorder, RoundedCornerShape(12.dp))
+                                .clickable { onChangeTheme(m) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(m.label, color = if (sel) Color.White else TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-advance chapters", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                        Text("Automatically play next preloaded chapter", color = TextMuted, fontSize = 12.sp)
+                    }
+                    Switch(checked = autoAdvance, onCheckedChange = onToggleAutoAdvance)
+                }
+                HorizontalDivider(color = ObsidianBorder, modifier = Modifier.padding(vertical = 10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-play on open", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                        Text("Start speaking automatically when opening a chapter", color = TextMuted, fontSize = 12.sp)
+                    }
+                    Switch(checked = autoPlay, onCheckedChange = onToggleAutoPlay)
+                }
+                HorizontalDivider(color = ObsidianBorder, modifier = Modifier.padding(vertical = 10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Reader Font Size", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text("${fontSizeSp.toInt()} sp", color = AufiOrange, fontWeight = FontWeight.Bold)
+                }
+                Slider(value = fontSizeSp, onValueChange = onChangeFontSize, valueRange = 14f..24f)
+            }
         }
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun InAppBrowserScreen(
+fun AufiBrowserScreen(
     initialUrl: String,
+    translateLang: String,
     onClose: () -> Unit,
     onExtractChapter: (ExtractedChapter) -> Unit
 ) {
@@ -492,11 +1003,8 @@ fun InAppBrowserScreen(
     var progress by remember { mutableIntStateOf(0) }
 
     BackHandler {
-        if (webViewRef?.canGoBack() == true) {
-            webViewRef?.goBack()
-        } else {
-            onClose()
-        }
+        if (webViewRef?.canGoBack() == true) webViewRef?.goBack()
+        else onClose()
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -505,8 +1013,8 @@ fun InAppBrowserScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CardBg)
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .background(ObsidianCard)
+                    .padding(horizontal = 6.dp, vertical = 6.dp)
             ) {
                 IconButton(onClick = onClose) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = TextPrimary)
@@ -520,13 +1028,26 @@ fun InAppBrowserScreen(
                 Text(
                     text = currentUrl.removePrefix("https://").removePrefix("http://"),
                     color = TextMuted,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 8.dp)
+                        .padding(horizontal = 6.dp)
                 )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (translateLang != "off") AufiOrange.copy(alpha = 0.2f) else ObsidianBg)
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = NovelTranslator.badgeFor(translateLang),
+                        color = if (translateLang != "off") AufiOrange else TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 IconButton(onClick = { webViewRef?.reload() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextPrimary)
                 }
@@ -563,6 +1084,7 @@ fun InAppBrowserScreen(
             )
         }
 
+        // Aufi-style Floating Orange Headphone FAB — extracts clean ad-free chapter & starts listening!
         FloatingActionButton(
             onClick = {
                 webViewRef?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
@@ -574,455 +1096,23 @@ fun InAppBrowserScreen(
                     }
                 }
             },
-            containerColor = AufiOrange,
+            containerColor = AufiOrangeDeep,
             contentColor = Color.White,
             shape = CircleShape,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(20.dp)
+                .size(58.dp)
         ) {
-            Icon(Icons.Default.Headphones, contentDescription = "Listen to this page")
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ReaderPlayerScreen(
-    chapter: ExtractedChapter?,
-    sentences: List<String>,
-    currentIdx: Int,
-    isPlaying: Boolean,
-    speechRate: Float,
-    chapterQueue: List<ExtractedChapter>,
-    activeChapterIdx: Int,
-    isPreloading: Boolean,
-    autoAdvance: Boolean,
-    availableVoices: List<VoiceOption>,
-    selectedVoiceName: String?,
-    isTranslating: Boolean,
-    translateStatus: String,
-    activeTargetLang: String?,
-    onBack: () -> Unit,
-    onSentenceClick: (Int) -> Unit,
-    onTogglePlay: () -> Unit,
-    onSeek: (Int) -> Unit,
-    onSkipBy: (Int) -> Unit,
-    onChangeRate: (Float) -> Unit,
-    onSelectChapter: (Int) -> Unit,
-    onToggleAutoAdvance: (Boolean) -> Unit,
-    onSelectVoice: (VoiceOption) -> Unit,
-    onRefreshVoices: () -> Unit,
-    onTranslate: (String, String?) -> Unit,
-    onNextChapter: () -> Unit
-) {
-    if (chapter == null) return
-    val context = LocalContext.current
-    val listState = rememberLazyListState()
-
-    var showChapterSheet by remember { mutableStateOf(false) }
-    var showVoiceSheet by remember { mutableStateOf(false) }
-    var showTranslateSheet by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
-
-    LaunchedEffect(currentIdx) {
-        if (currentIdx in sentences.indices) {
-            listState.animateScrollToItem((currentIdx - 1).coerceAtLeast(0))
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Top Header
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardBg)
-                .padding(horizontal = 6.dp, vertical = 8.dp)
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = chapter.title,
-                    color = TextPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Ch ${activeChapterIdx + 1} • Loaded ${chapterQueue.size}/10" + if (isPreloading) " (Loading...)" else "",
-                    color = TextMuted,
-                    fontSize = 11.sp
-                )
-            }
-            IconButton(onClick = { showTranslateSheet = true }) {
-                Icon(
-                    Icons.Default.Translate,
-                    contentDescription = "Translate",
-                    tint = if (activeTargetLang != null) AufiOrange else TextPrimary
-                )
-            }
-            IconButton(onClick = { showChapterSheet = true }) {
-                Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Chapters", tint = TextPrimary)
-            }
-            IconButton(onClick = { showSettingsSheet = true }) {
-                Icon(Icons.Default.MoreVert, contentDescription = "Settings", tint = TextPrimary)
-            }
-        }
-
-        if (isTranslating) {
-            LinearProgressIndicator(color = AufiOrange, modifier = Modifier.fillMaxWidth())
-            Text(
-                text = translateStatus,
-                color = AufiOrange,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-        }
-
-        // Sentences Reader
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            itemsIndexed(sentences) { index, sentence ->
-                val isActive = index == currentIdx
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (isActive) HighlightBg else Color.Transparent)
-                        .then(
-                            if (isActive) Modifier.border(1.dp, AufiOrange.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
-                            else Modifier
-                        )
-                        .clickable { onSentenceClick(index) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = sentence,
-                        color = if (isActive) Color.White else TextPrimary.copy(alpha = 0.88f),
-                        fontSize = 17.sp,
-                        lineHeight = 26.sp
-                    )
-                }
-            }
-
-            if (activeChapterIdx + 1 < chapterQueue.size || chapter.nextUrl != null) {
-                item {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = onNextChapter,
-                        colors = ButtonDefaults.buttonColors(containerColor = AufiOrange),
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Next Chapter")
-                    }
-                }
-            }
-        }
-
-        // Upgraded Media Player Dock
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardBg)
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-        ) {
-            val maxIdx = (sentences.size - 1).coerceAtLeast(1)
-            Slider(
-                value = currentIdx.toFloat(),
-                onValueChange = { onSeek(it.roundToInt()) },
-                valueRange = 0f..maxIdx.toFloat(),
-                colors = SliderDefaults.colors(
-                    thumbColor = AufiOrange,
-                    activeTrackColor = AufiOrange,
-                    inactiveTrackColor = SurfaceElevated
-                ),
-                modifier = Modifier.height(24.dp)
-            )
-
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Sentence ${currentIdx + 1} / ${sentences.size}", color = TextMuted, fontSize = 11.sp)
-                val pct = ((currentIdx + 1) * 100f / sentences.size.coerceAtLeast(1)).roundToInt()
-                Text("$pct%", color = TextMuted, fontSize = 11.sp)
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                TextButton(onClick = { showVoiceSheet = true }) {
-                    Icon(Icons.Default.RecordVoiceOver, contentDescription = "Voices", tint = AufiOrange, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Voice", color = TextPrimary, fontSize = 12.sp)
-                }
-
-                IconButton(onClick = { onSkipBy(-5) }) {
-                    Icon(Icons.Default.Replay5, contentDescription = "Back 5", tint = TextPrimary)
-                }
-
-                IconButton(onClick = { onSkipBy(-1) }) {
-                    Icon(Icons.Default.SkipPrevious, contentDescription = "Prev", tint = TextPrimary, modifier = Modifier.size(30.dp))
-                }
-
-                IconButton(
-                    onClick = onTogglePlay,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .background(AufiOrange, CircleShape)
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Play/Pause",
-                        tint = Color.White,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-
-                IconButton(onClick = { onSkipBy(1) }) {
-                    Icon(Icons.Default.SkipNext, contentDescription = "Next", tint = TextPrimary, modifier = Modifier.size(30.dp))
-                }
-
-                IconButton(onClick = { onSkipBy(5) }) {
-                    Icon(Icons.Default.Forward5, contentDescription = "Forward 5", tint = TextPrimary)
-                }
-
-                TextButton(onClick = {
-                    val nextRate = when {
-                        speechRate < 1.1f -> 1.25f
-                        speechRate < 1.4f -> 1.5f
-                        speechRate < 1.8f -> 2.0f
-                        else -> 1.0f
-                    }
-                    onChangeRate(nextRate)
-                }) {
-                    Text("${speechRate}x", color = AufiOrange, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-            }
-        }
-    }
-
-    // Chapter List Bottom Sheet (Aufi-style)
-    if (showChapterSheet) {
-        ModalBottomSheet(onDismissRequest = { showChapterSheet = false }, containerColor = CardBg) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("Chapter List", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text(
-                    text = "Loaded ${chapterQueue.size}/10" + if (isPreloading) " • Preloading next chapters..." else "",
-                    fontSize = 13.sp,
-                    color = TextMuted
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { (chapterQueue.size / 10f).coerceIn(0f, 1f) },
-                    color = AufiOrange,
-                    trackColor = SurfaceElevated,
-                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-
-                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    itemsIndexed(chapterQueue) { idx, ch ->
-                        val isCurrent = idx == activeChapterIdx
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isCurrent) HighlightBg else Color.Transparent)
-                                .clickable {
-                                    showChapterSheet = false
-                                    onSelectChapter(idx)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 12.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isCurrent) Icons.Default.GraphicEq else Icons.Default.MenuBook,
-                                contentDescription = null,
-                                tint = if (isCurrent) AufiOrange else TextMuted
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${idx + 1} • ${ch.title}",
-                                    color = if (isCurrent) AufiOrange else TextPrimary,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (isCurrent) {
-                                    Text("Now playing", color = TextMuted, fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
-        }
-    }
-
-    // Offline Google TTS Voice Picker Sheet
-    if (showVoiceSheet) {
-        LaunchedEffect(Unit) { onRefreshVoices() }
-        var offlineOnly by remember { mutableStateOf(true) }
-        val filteredVoices = remember(availableVoices, offlineOnly) {
-            if (offlineOnly) availableVoices.filter { it.isOffline } else availableVoices
-        }
-
-        ModalBottomSheet(onDismissRequest = { showVoiceSheet = false }, containerColor = CardBg) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("TTS Voices (${filteredVoices.size})", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                    TextButton(onClick = {
-                        try {
-                            context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
-                        } catch (_: Exception) {}
-                    }) {
-                        Text("Download More", color = AufiOrange, fontSize = 12.sp)
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = offlineOnly,
-                        onCheckedChange = { offlineOnly = it },
-                        colors = CheckboxDefaults.colors(checkedColor = AufiOrange)
-                    )
-                    Text("Offline voices only", color = TextPrimary, fontSize = 13.sp)
-                }
-
-                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    itemsIndexed(filteredVoices) { _, voiceOpt ->
-                        val isSelected = voiceOpt.voice.name == selectedVoiceName
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSelected) HighlightBg else Color.Transparent)
-                                .clickable { onSelectVoice(voiceOpt) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.RecordVoiceOver,
-                                contentDescription = null,
-                                tint = if (isSelected) AufiOrange else TextMuted
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(voiceOpt.displayName, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text(voiceOpt.languageLabel, color = TextMuted, fontSize = 11.sp)
-                            }
-                            if (isSelected) {
-                                Icon(Icons.Default.Check, contentDescription = null, tint = AufiOrange)
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
-        }
-    }
-
-    // Translation Sheet (Offline ML Kit)
-    if (showTranslateSheet) {
-        var sourceCode by remember { mutableStateOf(TranslateLanguage.ENGLISH) }
-        ModalBottomSheet(onDismissRequest = { showTranslateSheet = false }, containerColor = CardBg) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("Offline Chapter Translation", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text("Source: English • Tap target language to translate", fontSize = 12.sp, color = TextMuted)
-                Spacer(modifier = Modifier.height(10.dp))
-
-                if (activeTargetLang != null) {
-                    OutlinedButton(
-                        onClick = {
-                            showTranslateSheet = false
-                            onTranslate(sourceCode, null)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Show Original Text", color = AufiOrange)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-
-                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-                    itemsIndexed(TranslationManager.SUPPORTED_LANGUAGES) { _, lang ->
-                        val isSelected = lang.mlKitCode == activeTargetLang
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSelected) HighlightBg else Color.Transparent)
-                                .clickable {
-                                    showTranslateSheet = false
-                                    onTranslate(sourceCode, lang.mlKitCode)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 12.dp)
-                        ) {
-                            Text(lang.label, color = TextPrimary, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                            if (isSelected) {
-                                Icon(Icons.Default.Check, contentDescription = null, tint = AufiOrange)
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
-        }
-    }
-
-    // Reading Settings Sheet (Aufi-style)
-    if (showSettingsSheet) {
-        ModalBottomSheet(onDismissRequest = { showSettingsSheet = false }, containerColor = CardBg) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                Text(chapter.title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Auto-advance when a chapter ends", color = TextPrimary, fontWeight = FontWeight.Medium)
-                        Text("Move to next preloaded chapter automatically", color = TextMuted, fontSize = 12.sp)
-                    }
-                    Switch(
-                        checked = autoAdvance,
-                        onCheckedChange = onToggleAutoAdvance,
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AufiOrange)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-            }
+            Icon(Icons.Default.Headphones, contentDescription = "Listen to chapter", modifier = Modifier.size(28.dp))
         }
     }
 }
 
 @Composable
-fun MiniPlayerBar(
+fun AufiMiniPlayerBar(
     title: String,
-    progressText: String,
+    subtitle: String,
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
     onOpenReader: () -> Unit
@@ -1031,33 +1121,47 @@ fun MiniPlayerBar(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .background(CardBg)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF161C28))
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
             .clickable(onClick = onOpenReader)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Icon(Icons.Default.Headphones, contentDescription = null, tint = AufiOrange)
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(text = progressText, color = TextMuted, fontSize = 11.sp)
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(AufiOrange.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Headphones, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(20.dp))
         }
-        IconButton(onClick = onTogglePlay) {
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = TextMuted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(AufiOrangeDeep)
+                .clickable(onClick = onTogglePlay),
+            contentAlignment = Alignment.Center
+        ) {
             Icon(
                 imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                 contentDescription = "Play/Pause",
-                tint = AufiOrange
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
             )
         }
     }
 }
 
 private fun getFileName(context: android.content.Context, uri: Uri): String {
-    var name = "Local Book"
+    var name = "Local Book.txt"
     context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
         val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
         if (idx >= 0 && cursor.moveToFirst()) {

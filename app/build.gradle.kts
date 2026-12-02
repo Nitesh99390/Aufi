@@ -12,8 +12,8 @@ android {
         applicationId = "com.nitesh.auficlone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
     }
 
     buildTypes {
@@ -50,5 +50,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.media:media:1.7.0")
-    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("org.jsoup:jsoup:1.18.3")
 }
