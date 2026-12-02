@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.AufiClone" parent="android:Theme.Material.NoActionBar" />
+</resources>
