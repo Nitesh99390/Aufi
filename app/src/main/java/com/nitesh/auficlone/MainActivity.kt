@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -58,6 +59,7 @@ import com.nitesh.auficlone.data.ReaderThemeMode
 import com.nitesh.auficlone.parser.ContentExtractor
 import com.nitesh.auficlone.parser.ExtractedChapter
 import com.nitesh.auficlone.parser.EpubExporter
+import com.nitesh.auficlone.parser.WebLiveReader
 import com.nitesh.auficlone.parser.WebViewChapterPreloader
 import com.nitesh.auficlone.parser.WtrLabDirectFetcher
 import com.nitesh.auficlone.translate.NovelTranslator
@@ -562,6 +564,12 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 AppScreen.BROWSER -> AufiBrowserScreen(
                     initialUrl = browserUrl,
                     translateLang = translateLang,
+                    ttsManager = ttsManager,
+                    onChangeLang = { newLang ->
+                        if (newLang != translateLang) translatedCache.clear()
+                        translateLang = newLang
+                        LibraryStore.setTranslateLang(context, newLang)
+                    },
                     onClose = {
                         currentScreen = if (returnToReaderFromBrowser && chapters.isNotEmpty()) AppScreen.READER else AppScreen.HOME
                         returnToReaderFromBrowser = false
@@ -1186,13 +1194,119 @@ fun AufiSettingsScreen(
 fun AufiBrowserScreen(
     initialUrl: String,
     translateLang: String,
+    ttsManager: TtsManager,
+    onChangeLang: (String) -> Unit,
     onClose: () -> Unit,
     onExtractChapters: (List<ExtractedChapter>) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var currentUrl by remember { mutableStateOf(initialUrl) }
     var progress by remember { mutableIntStateOf(0) }
+
+    // Live On-Website Reader state
+    var liveActive by remember { mutableStateOf(false) }
+    var liveTitle by remember { mutableStateOf("") }
+    var liveOriginals by remember { mutableStateOf<List<String>>(emptyList()) }
+    var liveNextUrl by remember { mutableStateOf<String?>(null) }
+    var isLiveTranslating by remember { mutableStateOf(false) }
+    var showLangDialog by remember { mutableStateOf(false) }
+    var autoContinueOnPageFinish by remember { mutableStateOf(false) }
+    val liveGen = remember { intArrayOf(0) }
+
+    val isPlaying by ttsManager.isPlaying.collectAsState()
+    val currentIdx by ttsManager.currentIndex.collectAsState()
+    val speechRate by ttsManager.speechRate.collectAsState()
+
+    fun startLiveOnCurrentPage(startAt: Int = 0) {
+        val wv = webViewRef ?: return
+        val gen = ++liveGen[0]
+        wv.evaluateJavascript(WebLiveReader.TAG_AND_EXTRACT_JS) { raw ->
+            val page = WebLiveReader.parseTagResult(raw)
+            if (page == null || page.paragraphs.isEmpty()) {
+                Toast.makeText(context, "Open a chapter page first to listen", Toast.LENGTH_SHORT).show()
+                return@evaluateJavascript
+            }
+            liveActive = true
+            liveTitle = page.title
+            liveOriginals = page.paragraphs
+            liveNextUrl = page.nextUrl ?: ContentExtractor.inferNextChapterUrl(wv.url ?: currentUrl)
+
+            val lang = translateLang
+            scope.launch {
+                val spokenLines = if (lang != "off") {
+                    isLiveTranslating = true
+                    ttsManager.pause()
+                    val tr = try {
+                        NovelTranslator.translateSentences(page.paragraphs, lang)
+                    } finally {
+                        if (gen == liveGen[0]) isLiveTranslating = false
+                    }
+                    if (gen != liveGen[0]) return@launch
+                    wv.evaluateJavascript(WebLiveReader.applyTranslationsJs(tr), null)
+                    tr
+                } else {
+                    isLiveTranslating = false
+                    wv.evaluateJavascript(WebLiveReader.RESTORE_ORIGINAL_JS, null)
+                    page.paragraphs
+                }
+                val safeStart = startAt.coerceIn(0, spokenLines.lastIndex.coerceAtLeast(0))
+                ttsManager.setLanguageForCode(lang)
+                ttsManager.loadChapter(page.title, spokenLines, safeStart)
+                ttsManager.play(safeStart)
+                wv.evaluateJavascript(WebLiveReader.highlightJs(safeStart), null)
+            }
+        }
+    }
+
+    // Highlight & smoothly auto-scroll the live webpage as TTS moves through paragraphs!
+    LaunchedEffect(liveActive, currentIdx, isPlaying) {
+        if (liveActive) {
+            webViewRef?.evaluateJavascript(WebLiveReader.highlightJs(currentIdx), null)
+        }
+    }
+
+    // Re-translate live webpage immediately when user switches language in browser!
+    LaunchedEffect(translateLang) {
+        if (liveActive && liveOriginals.isNotEmpty()) {
+            val resumeIdx = currentIdx
+            startLiveOnCurrentPage(startAt = resumeIdx)
+        }
+    }
+
+    // Auto-advance when current webpage finishes reading: click Next link OR auto-scroll infinite-scroll sites!
+    DisposableEffect(liveActive, liveNextUrl, liveOriginals.size) {
+        if (liveActive) {
+            ttsManager.onChapterComplete = {
+                val wv = webViewRef
+                val next = liveNextUrl
+                if (wv != null && !next.isNullOrBlank()) {
+                    Toast.makeText(context, "Loading next chapter on website...", Toast.LENGTH_SHORT).show()
+                    autoContinueOnPageFinish = true
+                    wv.loadUrl(next)
+                } else if (wv != null) {
+                    // Infinite-scroll site (e.g. alicesw.com): scroll to bottom & continue seamlessly!
+                    val prevCount = liveOriginals.size
+                    wv.evaluateJavascript(WebLiveReader.SCROLL_BOTTOM_JS, null)
+                    scope.launch {
+                        kotlinx.coroutines.delay(2_400L)
+                        wv.evaluateJavascript(WebLiveReader.TAG_AND_EXTRACT_JS) { raw ->
+                            val updated = WebLiveReader.parseTagResult(raw)
+                            if (updated != null && updated.paragraphs.size > prevCount) {
+                                startLiveOnCurrentPage(startAt = prevCount)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        onDispose {
+            if (liveActive) {
+                ttsManager.onChapterComplete = null
+            }
+        }
+    }
 
     BackHandler {
         if (webViewRef?.canGoBack() == true) webViewRef?.goBack()
@@ -1230,11 +1344,13 @@ fun AufiBrowserScreen(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (translateLang != "off") AufiOrange.copy(alpha = 0.2f) else ObsidianBg)
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                        .background(if (translateLang != "off") AufiOrange.copy(alpha = 0.22f) else ObsidianBg)
+                        .border(1.dp, if (translateLang != "off") AufiOrange else ObsidianBorder, RoundedCornerShape(8.dp))
+                        .clickable { showLangDialog = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = NovelTranslator.badgeFor(translateLang),
+                        text = "A文 ${NovelTranslator.badgeFor(translateLang)}",
                         color = if (translateLang != "off") AufiOrange else TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1253,17 +1369,47 @@ fun AufiBrowserScreen(
                 )
             }
 
+            if (isLiveTranslating) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AufiOrange.copy(alpha = 0.16f))
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Translating live page to ${NovelTranslator.labelFor(translateLang)}...",
+                        color = AufiOrange,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        addJavascriptInterface(object {
+                            @JavascriptInterface
+                            fun onParagraphTap(idx: Int) {
+                                post {
+                                    if (liveActive) {
+                                        ttsManager.play(idx)
+                                    }
+                                }
+                            }
+                        }, "AneBridge")
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (url != null) currentUrl = url
+                                if (autoContinueOnPageFinish) {
+                                    autoContinueOnPageFinish = false
+                                    postDelayed({ startLiveOnCurrentPage(startAt = 0) }, 1_200L)
+                                }
                             }
 
-                            // Next.js / SPA sites (WTR-LAB) change the URL without a page load
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                 if (url != null) currentUrl = url
                             }
@@ -1278,94 +1424,146 @@ fun AufiBrowserScreen(
                     }
                 },
                 onRelease = { it.stopLoading(); it.destroy() },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
             )
-        }
 
-        // Aufi-style Floating Orange Headphone FAB — extracts clean ad-free chapter & starts listening!
-        FloatingActionButton(
-            onClick = {
-                webViewRef?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
-                    val liveUrl = webViewRef?.url ?: currentUrl
-                    val extracted = ContentExtractor.parseJsResults(result, liveUrl)
-                    if (extracted.isNotEmpty()) {
-                        onExtractChapters(extracted)
-                    } else {
-                        Toast.makeText(context, "Open a chapter page first to listen", Toast.LENGTH_SHORT).show()
+            // Sleek On-Website Floating Audio Dock (Play, Translate, Speed, Prev/Next right on the website!)
+            Surface(
+                color = ObsidianCard,
+                tonalElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, ObsidianBorder)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    // Speed Cycle Chip
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianBg)
+                            .border(1.dp, ObsidianBorder, RoundedCornerShape(10.dp))
+                            .clickable {
+                                val speeds = listOf(0.8f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                                val next = speeds.firstOrNull { it > speechRate + 0.05f } ?: speeds.first()
+                                ttsManager.setRate(next)
+                                LibraryStore.setSpeechRate(context, next)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "${String.format(java.util.Locale.US, "%.2g", speechRate)}x",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    IconButton(onClick = { if (liveActive) ttsManager.skipPrevious() }) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = TextPrimary)
+                    }
+
+                    // Main Play / Pause right on the website!
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(AufiOrangeDeep)
+                            .clickable {
+                                if (!liveActive) {
+                                    startLiveOnCurrentPage(startAt = 0)
+                                } else if (isPlaying) {
+                                    ttsManager.pause()
+                                } else {
+                                    ttsManager.play(currentIdx)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (liveActive && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "Play on Website",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+
+                    IconButton(onClick = { if (liveActive) ttsManager.skipNext() }) {
+                        Icon(Icons.Default.SkipNext, contentDescription = "Next", tint = TextPrimary)
+                    }
+
+                    // Optional: Open in Clean Reader / EPUB Export Mode
+                    IconButton(onClick = {
+                        ttsManager.pause()
+                        liveActive = false
+                        webViewRef?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
+                            val liveUrl = webViewRef?.url ?: currentUrl
+                            val extracted = ContentExtractor.parseJsResults(result, liveUrl)
+                            if (extracted.isNotEmpty()) {
+                                onExtractChapters(extracted)
+                            } else {
+                                Toast.makeText(context, "Open a chapter page first", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.LibraryBooks,
+                            contentDescription = "Clean Reader Mode",
+                            tint = TextMuted
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showLangDialog) {
+        AlertDialog(
+            onDismissRequest = { showLangDialog = false },
+            containerColor = ObsidianCard,
+            title = { Text("Translate Website Live", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NovelTranslator.LANGUAGES.forEach { opt ->
+                        val selected = opt.code == translateLang
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) AufiOrange.copy(alpha = 0.2f) else ObsidianBg)
+                                .clickable {
+                                    showLangDialog = false
+                                    onChangeLang(opt.code)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = opt.label,
+                                color = if (selected) AufiOrange else TextPrimary,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selected) {
+                                Icon(Icons.Default.Check, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(18.dp))
+                            }
+                        }
                     }
                 }
             },
-            containerColor = AufiOrangeDeep,
-            contentColor = Color.White,
-            shape = CircleShape,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(20.dp)
-                .size(58.dp)
-        ) {
-            Icon(Icons.Default.Headphones, contentDescription = "Listen to chapter", modifier = Modifier.size(28.dp))
-        }
+            confirmButton = {
+                TextButton(onClick = { showLangDialog = false }) {
+                    Text("Close", color = AufiOrange)
+                }
+            }
+        )
     }
-}
-
-@Composable
-fun AufiMiniPlayerBar(
-    title: String,
-    subtitle: String,
-    isPlaying: Boolean,
-    onTogglePlay: () -> Unit,
-    onOpenReader: () -> Unit
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xFF161C28))
-            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
-            .clickable(onClick = onOpenReader)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(AufiOrange.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Default.Headphones, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(20.dp))
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = TextMuted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(AufiOrangeDeep)
-                .clickable(onClick = onTogglePlay),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = "Play/Pause",
-                tint = Color.White,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-    }
-}
-
-private fun getFileName(context: android.content.Context, uri: Uri): String {
-    var name = "Local Book.txt"
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (idx >= 0 && cursor.moveToFirst()) {
-            name = cursor.getString(idx) ?: name
-        }
-    }
-    return name
 }
