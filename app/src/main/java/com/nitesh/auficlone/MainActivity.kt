@@ -1219,9 +1219,11 @@ fun AufiBrowserScreen(
     val currentIdx by ttsManager.currentIndex.collectAsState()
     val speechRate by ttsManager.speechRate.collectAsState()
 
-    fun startLiveOnCurrentPage(startAt: Int = 0) {
+    fun startLiveOnCurrentPage(startAt: Int = 0, allowGoogleRetry: Boolean = true) {
         val wv = webViewRef ?: return
         val gen = ++liveGen[0]
+        val lang = translateLang
+
         wv.evaluateJavascript(WebLiveReader.TAG_AND_EXTRACT_JS) { raw ->
             val page = WebLiveReader.parseTagResult(raw)
             if (page == null || page.paragraphs.isEmpty()) {
@@ -1233,9 +1235,26 @@ fun AufiBrowserScreen(
             liveOriginals = page.paragraphs
             liveNextUrl = page.nextUrl ?: ContentExtractor.inferNextChapterUrl(wv.url ?: currentUrl)
 
-            val lang = translateLang
+            // If user wants translation & Chrome-style Google Page Translator hasn't translated DOM yet, inject it first!
+            if (lang != "off" && !page.translatedByGooglePage && allowGoogleRetry) {
+                isLiveTranslating = true
+                ttsManager.pause()
+                wv.evaluateJavascript(WebLiveReader.injectGooglePageTranslateJs(lang), null)
+                scope.launch {
+                    kotlinx.coroutines.delay(2_200L)
+                    if (gen != liveGen[0]) return@launch
+                    startLiveOnCurrentPage(startAt = startAt, allowGoogleRetry = false)
+                }
+                return@evaluateJavascript
+            }
+
             scope.launch {
-                val spokenLines = if (lang != "off") {
+                val spokenLines = if (lang != "off" && page.translatedByGooglePage) {
+                    // Already translated cleanly by Google Page Translator right inside the webpage — instant TTS!
+                    isLiveTranslating = false
+                    page.paragraphs
+                } else if (lang != "off") {
+                    // Fallback ONLY if a strict CSP website blocked Google's element.js
                     isLiveTranslating = true
                     ttsManager.pause()
                     val tr = try {
@@ -1248,7 +1267,6 @@ fun AufiBrowserScreen(
                     tr
                 } else {
                     isLiveTranslating = false
-                    wv.evaluateJavascript(WebLiveReader.RESTORE_ORIGINAL_JS, null)
                     page.paragraphs
                 }
                 val safeStart = startAt.coerceIn(0, spokenLines.lastIndex.coerceAtLeast(0))
@@ -1269,6 +1287,15 @@ fun AufiBrowserScreen(
 
     // Re-translate live webpage immediately when user switches language in browser!
     LaunchedEffect(translateLang) {
+        val wv = webViewRef
+        if (wv != null) {
+            if (translateLang != "off") {
+                wv.evaluateJavascript(WebLiveReader.injectGooglePageTranslateJs(translateLang), null)
+            } else {
+                wv.evaluateJavascript(WebLiveReader.CLEAR_GOOGLE_TRANSLATE_JS, null)
+                wv.reload()
+            }
+        }
         if (liveActive && liveOriginals.isNotEmpty()) {
             val resumeIdx = currentIdx
             startLiveOnCurrentPage(startAt = resumeIdx)
@@ -1404,9 +1431,12 @@ fun AufiBrowserScreen(
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (url != null) currentUrl = url
+                                if (translateLang != "off") {
+                                    view?.evaluateJavascript(WebLiveReader.injectGooglePageTranslateJs(translateLang), null)
+                                }
                                 if (autoContinueOnPageFinish) {
                                     autoContinueOnPageFinish = false
-                                    postDelayed({ startLiveOnCurrentPage(startAt = 0) }, 1_200L)
+                                    postDelayed({ startLiveOnCurrentPage(startAt = 0) }, 1_800L)
                                 }
                             }
 
@@ -1566,4 +1596,66 @@ fun AufiBrowserScreen(
             }
         )
     }
+}
+
+@Composable
+fun AufiMiniPlayerBar(
+    title: String,
+    subtitle: String,
+    isPlaying: Boolean,
+    onTogglePlay: () -> Unit,
+    onOpenReader: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF161C28))
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+            .clickable(onClick = onOpenReader)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(AufiOrange.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Headphones, contentDescription = null, tint = AufiOrange, modifier = Modifier.size(20.dp))
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = TextMuted, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(AufiOrangeDeep)
+                .clickable(onClick = onTogglePlay),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = "Play/Pause",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+private fun getFileName(context: android.content.Context, uri: Uri): String {
+    var name = "Local Book.txt"
+    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (idx >= 0 && cursor.moveToFirst()) {
+            name = cursor.getString(idx) ?: name
+        }
+    }
+    return name
 }
