@@ -230,15 +230,67 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
             }
             var consecutiveFailures = 0
 
+            // If no traditional Next link exists (infinite-scroll site like alicesw.com), auto-scroll in hidden WebView!
+            val initialNext = cursor.nextUrl ?: ContentExtractor.inferNextChapterUrl(cursor.sourceUrl)
+            if (initialNext.isNullOrBlank() && !cursor.sourceUrl.isNullOrBlank()) {
+                val pageUrl = cursor.sourceUrl!!
+                WebViewChapterPreloader.fetchInfiniteScrollChapters(
+                    context = context,
+                    url = pageUrl,
+                    alreadyLoadedCount = loaded.size,
+                    maxScrollSteps = 12
+                ) { updatedAll ->
+                    if (activeBookId == bookId && updatedAll.size > chapters.size) {
+                        chapters = updatedAll
+                        LibraryStore.updateProgress(
+                            context, bookId, activeChapterIdx, updatedAll.size,
+                            ttsManager.currentIndex.value, displayedSentences.size.coerceAtLeast(1)
+                        )
+                        library = LibraryStore.getEntries(context)
+                        // Pre-translate newly discovered next chapter ahead of listening position!
+                        val nextIdx = activeChapterIdx + 1
+                        val nextCh = updatedAll.getOrNull(nextIdx)
+                        if (translateLang != "off" && nextCh != null && !translatedCache.containsKey(nextIdx)) {
+                            scope.launch(Dispatchers.IO) {
+                                val tr = NovelTranslator.translateSentences(nextCh.sentences, translateLang)
+                                withContext(Dispatchers.Main) { translatedCache[nextIdx] = tr }
+                            }
+                        }
+                    }
+                }
+                withContext(Dispatchers.Main) { isPreloading = false }
+                return@launch
+            }
+
             while (activeBookId == bookId && loaded.size < 2000) {
                 val nextUrl = cursor.nextUrl ?: ContentExtractor.inferNextChapterUrl(cursor.sourceUrl) ?: break
+                // On WTR-LAB, keep a smart 3-chapter rolling buffer ahead of current chapter so IP rate-limit captcha never triggers!
+                if (WtrLabDirectFetcher.isWtrLabChapterUrl(nextUrl)) {
+                    while (activeBookId == bookId && loaded.size >= activeChapterIdx + 4) {
+                        kotlinx.coroutines.delay(2_500L)
+                    }
+                    if (activeBookId != bookId) break
+                }
                 if (visited.contains(nextUrl)) break
                 visited.add(nextUrl)
 
-                val fetched = WtrLabDirectFetcher.fetchChapter(nextUrl, loaded.size + 1)
+                val candidate = WtrLabDirectFetcher.fetchChapter(nextUrl, loaded.size + 1)
                     ?: ContentExtractor.fetchChapterFromUrl(nextUrl, loaded.size + 1)
                     ?: WebViewChapterPreloader.fetchRenderedChapter(context, nextUrl, loaded.size + 1)
 
+                // Never pollute chapter list with Cloudflare / WTR-LAB IP security check pages!
+                if (candidate != null && ContentExtractor.isBlockedOrChallengeText(candidate.sentences)) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            "Site security check / login required — tap Web button to verify",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    break
+                }
+
+                val fetched = candidate
                 if (fetched == null) {
                     consecutiveFailures++
                     if (consecutiveFailures >= 2) break
@@ -635,10 +687,11 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         } else if (chapters.isNotEmpty()) {
                             val last = chapters.last()
                             val next = last.nextUrl ?: ContentExtractor.inferNextChapterUrl(last.sourceUrl)
-                            if (next.isNullOrBlank()) {
-                                Toast.makeText(context, "Infinite-scroll site: tap Web, scroll down to load more chapters, then tap headphones", Toast.LENGTH_LONG).show()
+                            if (next.isNullOrBlank() && last.sourceUrl.isNullOrBlank()) {
+                                Toast.makeText(context, "No web source URL found for this chapter", Toast.LENGTH_SHORT).show()
                             } else {
-                                Toast.makeText(context, "Loading next chapters in background...", Toast.LENGTH_SHORT).show()
+                                val msg = if (next.isNullOrBlank()) "Auto-scrolling page to extract more chapters..." else "Loading next chapters in background..."
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 startWebPreload(chapters, activeBookId)
                             }
                         }

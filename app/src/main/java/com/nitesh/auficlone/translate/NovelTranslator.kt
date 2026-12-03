@@ -1,11 +1,6 @@
 package com.nitesh.auficlone.translate
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.BufferedReader
@@ -57,8 +52,7 @@ object NovelTranslator {
         val current = ArrayList<String>()
         var currentChars = 0
         for (s in sentences) {
-            // Keep batches compact (~850 chars / max 18 lines) so CJK & Hindi translate fast & reliably via POST
-            if ((currentChars + s.length > 850 || current.size >= 18) && current.isNotEmpty()) {
+            if ((currentChars + s.length > 1200 || current.size >= 22) && current.isNotEmpty()) {
                 batches.add(current.toList())
                 current.clear()
                 currentChars = 0
@@ -69,19 +63,11 @@ object NovelTranslator {
         if (current.isNotEmpty()) batches.add(current.toList())
 
         val fail = Failure()
-        val gate = Semaphore(3)
-        val translatedBatches = coroutineScope {
-            batches.map { b ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        translateBatch(b, targetLang, fail)
-                    }
-                }
-            }.awaitAll()
-        }
-
         val output = ArrayList<String>(sentences.size)
-        for (tb in translatedBatches) output.addAll(tb)
+        for ((idx, b) in batches.withIndex()) {
+            if (idx > 0) try { Thread.sleep(150L) } catch (_: Throwable) {}
+            output.addAll(translateBatch(b, targetLang, fail))
+        }
 
         val finalResult = if (output.size == sentences.size) output else sentences
         if (!fail.failed && output.size == sentences.size) {
@@ -108,43 +94,114 @@ object NovelTranslator {
 
     private fun translateSingle(text: String, targetLang: String, fail: Failure): String {
         if (text.isBlank()) return text
-        // POST avoids HTTP 414 Request-URI Too Long on Chinese/CJK text (where each char expands 9x in URL encoding!)
-        val endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t"
-        val bodyBytes = ("q=" + URLEncoder.encode(text, "UTF-8")).toByteArray(Charsets.UTF_8)
+        val encoded = URLEncoder.encode(text, "UTF-8")
 
-        for (attempt in 0..1) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    doOutput = true
-                    connectTimeout = 9_000
-                    readTimeout = 12_000
-                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                    setRequestProperty("Content-Length", bodyBytes.size.toString())
-                }
-                conn.outputStream.use { it.write(bodyBytes) }
-                if (conn.responseCode in 200..299) {
-                    val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
-                    val outer = JSONArray(raw)
-                    val segments = outer.optJSONArray(0) ?: return text
-                    val sb = StringBuilder()
-                    for (i in 0 until segments.length()) {
-                        val seg = segments.optJSONArray(i)
-                        val part = seg?.optString(0)
-                        if (!part.isNullOrEmpty()) sb.append(part)
-                    }
-                    return sb.toString().ifBlank { text }
-                }
-            } catch (_: Throwable) {
-                // Retry once on transient network blip
-            } finally {
-                try { conn?.disconnect() } catch (_: Throwable) {}
-            }
-            if (attempt == 0) try { Thread.sleep(350) } catch (_: Throwable) {}
+        // 1) Primary: Google Translate gtx via POST (handles huge CJK/Unicode without HTTP 414)
+        postGtx(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t",
+            encoded
+        )?.let { return it }
+
+        // 2) Fallback 1: Google clients5 dict-chrome-ex endpoint (separate rate-limit bucket!)
+        postClients5(
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=$targetLang",
+            encoded
+        )?.let { return it }
+
+        // 3) Fallback 2: GET gtx for shorter strings
+        if (encoded.length < 1800) {
+            getGtx(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t&q=$encoded"
+            )?.let { return it }
         }
+
         fail.failed = true
         return text
+    }
+
+    private fun postGtx(endpoint: String, encodedQ: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val bodyBytes = ("q=$encodedQ").toByteArray(Charsets.UTF_8)
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 9_000
+                readTimeout = 12_000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Content-Length", bodyBytes.size.toString())
+            }
+            conn.outputStream.use { it.write(bodyBytes) }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+            parseGtxArray(raw)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun postClients5(endpoint: String, encodedQ: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val bodyBytes = ("q=$encodedQ").toByteArray(Charsets.UTF_8)
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 9_000
+                readTimeout = 12_000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Content-Length", bodyBytes.size.toString())
+            }
+            conn.outputStream.use { it.write(bodyBytes) }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+            val arr = JSONArray(raw)
+            // dict-chrome-ex returns either [["translated", "src"]] or ["translated"]
+            val first = arr.opt(0)
+            when (first) {
+                is JSONArray -> first.optString(0)?.takeIf { it.isNotBlank() }
+                is String -> first.takeIf { it.isNotBlank() }
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun getGtx(endpoint: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 9_000
+                readTimeout = 12_000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+            parseGtxArray(raw)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun parseGtxArray(raw: String): String? {
+        val outer = JSONArray(raw)
+        val segments = outer.optJSONArray(0) ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until segments.length()) {
+            val seg = segments.optJSONArray(i)
+            val part = seg?.optString(0)
+            if (!part.isNullOrEmpty()) sb.append(part)
+        }
+        return sb.toString().ifBlank { null }
     }
 }

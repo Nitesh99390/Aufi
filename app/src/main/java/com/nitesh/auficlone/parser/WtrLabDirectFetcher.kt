@@ -70,33 +70,51 @@ object WtrLabDirectFetcher {
             //    translate=web only returns the ORIGINAL (e.g. Chinese) text, which the English TTS voice cannot read.
             var title = chTitle
             var rawParagraphs: List<String> = emptyList()
+            var glossaryTerms: JSONArray? = null
             val aiResp = postReaderApi(chapterId.toString(), chOrder.toString(), rawId.toString(), "ai", browserCookies)
             if (aiResp != null) {
                 aiResp.optJSONObject("chapter")?.optString("title")?.takeIf { it.isNotBlank() }?.let { title = it }
+                glossaryTerms = extractGlossaryTerms(aiResp)
                 val contentUrl = aiResp.optString("content_url", "")
                 if (contentUrl.isNotBlank()) {
                     val full = if (contentUrl.startsWith("http")) contentUrl else "https://wtr-lab.com$contentUrl"
                     val contentJson = getJson(full, browserCookies)
                     val inner = contentJson?.optJSONObject("data")?.optJSONObject("data")
                     inner?.optString("title")?.takeIf { it.isNotBlank() }?.let { title = it }
+                    extractGlossaryTerms(contentJson)?.let { glossaryTerms = it }
                     rawParagraphs = bodyToParagraphs(inner?.opt("body"))
                 } else {
-                    // Some responses carry the body inline
                     rawParagraphs = bodyToParagraphs(aiResp.optJSONObject("data")?.optJSONObject("data")?.opt("body"))
                 }
             }
 
-            // 2) Fallback: raw/web body (original language) so the chapter still loads
+            // If AI translation returned a guest registration wall or challenge (guests limited to Ch 1-10 on WTR-LAB),
+            // discard it and seamlessly fall back to Google Web translation (works for ALL chapters without login!)
+            if (rawParagraphs.isNotEmpty() && ContentExtractor.isBlockedOrChallengeText(rawParagraphs)) {
+                rawParagraphs = emptyList()
+            }
+
+            // 2) Fallback: Google Web translation (works past Ch 10 even without WTR-LAB login!)
             if (rawParagraphs.isEmpty()) {
                 val webResp = postReaderApi(chapterId.toString(), chOrder.toString(), rawId.toString(), "web", browserCookies)
                     ?: return null
-                rawParagraphs = bodyToParagraphs(
-                    webResp.optJSONObject("data")?.optJSONObject("data")?.opt("body")
-                )
+                extractGlossaryTerms(webResp)?.let { glossaryTerms = it }
+                val webContentUrl = webResp.optString("content_url", "")
+                if (webContentUrl.isNotBlank()) {
+                    val full = if (webContentUrl.startsWith("http")) webContentUrl else "https://wtr-lab.com$webContentUrl"
+                    val contentJson = getJson(full, browserCookies)
+                    extractGlossaryTerms(contentJson)?.let { glossaryTerms = it }
+                    rawParagraphs = bodyToParagraphs(contentJson?.optJSONObject("data")?.optJSONObject("data")?.opt("body"))
+                } else {
+                    rawParagraphs = bodyToParagraphs(webResp.optJSONObject("data")?.optJSONObject("data")?.opt("body"))
+                }
             }
 
-            val sentences = ContentExtractor.cleanAndSplitParagraphs(rawParagraphs.joinToString("\n"))
-            if (sentences.isEmpty()) return null
+            // Replace WTR-LAB glossary tokens (※0∴, ※4∴, ※5∴) with real character & term names!
+            val resolvedParagraphs = applyGlossary(rawParagraphs, glossaryTerms)
+            title = applyGlossaryToLine(title, glossaryTerms)
+            val sentences = ContentExtractor.cleanAndSplitParagraphs(resolvedParagraphs.joinToString("\n"))
+            if (sentences.isEmpty() || ContentExtractor.isBlockedOrChallengeText(sentences)) return null
 
             val nextUrl = if (totalChapters <= 0 || chOrder < totalChapters) {
                 ContentExtractor.inferNextChapterUrl(cleanBase)
@@ -230,5 +248,33 @@ object WtrLabDirectFetcher {
         } else {
             decrypted.split(Regex("\\r?\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
         }
+    }
+
+    private fun extractGlossaryTerms(root: JSONObject?): JSONArray? {
+        if (root == null) return null
+        val data = root.optJSONObject("data")
+        val inner = data?.optJSONObject("data")
+        val gd = inner?.optJSONObject("glossary_data")
+            ?: data?.optJSONObject("glossary_data")
+            ?: root.optJSONObject("glossary_data")
+        return gd?.optJSONArray("terms")?.takeIf { it.length() > 0 }
+    }
+
+    private fun applyGlossaryToLine(line: String, terms: JSONArray?): String {
+        if (terms == null || !line.contains("※")) return line
+        var out = line
+        for (i in 0 until terms.length()) {
+            val entry = terms.optJSONArray(i)
+            val termName = entry?.optString(0)?.takeIf { it.isNotBlank() }
+                ?: terms.optString(i).takeIf { it.isNotBlank() && !it.startsWith("[") }
+                ?: continue
+            out = out.replace("※$i∴", termName).replace("※$i※", termName)
+        }
+        return out
+    }
+
+    private fun applyGlossary(paragraphs: List<String>, terms: JSONArray?): List<String> {
+        if (terms == null || terms.length() == 0) return paragraphs
+        return paragraphs.map { applyGlossaryToLine(it, terms) }
     }
 }

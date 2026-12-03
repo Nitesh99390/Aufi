@@ -143,4 +143,131 @@ object WebViewChapterPreloader {
             }
         }
     }
+
+    /**
+     * Auto-scrolls infinite-scroll novel pages (e.g. alicesw.com) in a hidden window-attached WebView
+     * so Chapter 2, 3, 4... extract automatically in the background without manual Web-tab scrolling!
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun fetchInfiniteScrollChapters(
+        context: Context,
+        url: String,
+        alreadyLoadedCount: Int,
+        maxScrollSteps: Int = 12,
+        onChaptersUpdated: (List<ExtractedChapter>) -> Unit
+    ) = withTimeoutOrNull(90_000L) {
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                var finished = false
+                var webView: WebView? = null
+                val decor = (context as? Activity)?.window?.decorView as? ViewGroup
+
+                fun complete() {
+                    if (finished) return
+                    finished = true
+                    handler.removeCallbacksAndMessages(null)
+                    try {
+                        webView?.stopLoading()
+                        (webView?.parent as? ViewGroup)?.removeView(webView)
+                        webView?.destroy()
+                    } catch (_: Throwable) {}
+                    webView = null
+                    if (cont.isActive) cont.resume(Unit)
+                }
+
+                try {
+                    val wv = WebView(context).apply {
+                        alpha = 0f
+                        translationX = 20_000f
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        visibility = View.INVISIBLE
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadsImagesAutomatically = false
+                        settings.blockNetworkImage = true
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.userAgentString =
+                            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    }
+                    try {
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+                    } catch (_: Throwable) {}
+
+                    if (decor != null) {
+                        decor.addView(wv, ViewGroup.LayoutParams(900, 1400))
+                    }
+                    webView = wv
+
+                    var bestCount = alreadyLoadedCount.coerceAtLeast(1)
+                    var scrollStep = 0
+                    var staleSteps = 0
+
+                    val scrollJs = """
+                        (function(){
+                            try {
+                                window.scrollTo(0, document.body.scrollHeight);
+                                document.documentElement.scrollTop = document.documentElement.scrollHeight;
+                                document.querySelectorAll('div, main, section').forEach(function(el){
+                                    if (el.scrollHeight > el.clientHeight + 200) {
+                                        el.scrollTop = el.scrollHeight;
+                                    }
+                                });
+                            } catch(e){}
+                        })();
+                    """.trimIndent()
+
+                    fun runScrollStep(loadedUrl: String) {
+                        if (finished) return
+                        if (scrollStep >= maxScrollSteps || staleSteps >= 3) {
+                            complete()
+                            return
+                        }
+                        scrollStep++
+                        wv.evaluateJavascript(scrollJs, null)
+                        handler.postDelayed({
+                            if (finished) return@postDelayed
+                            wv.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { raw ->
+                                if (finished) return@evaluateJavascript
+                                val allCh = ContentExtractor.parseJsResults(raw, loadedUrl)
+                                if (allCh.size > bestCount) {
+                                    bestCount = allCh.size
+                                    staleSteps = 0
+                                    onChaptersUpdated(allCh)
+                                } else {
+                                    staleSteps++
+                                }
+                                handler.postDelayed({ runScrollStep(loadedUrl) }, 1_200L)
+                            }
+                        }, 2_200L)
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        private var started = false
+                        override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                            if (finished || started) return
+                            started = true
+                            val finalUrl = loadedUrl ?: url
+                            handler.postDelayed({ runScrollStep(finalUrl) }, 1_400L)
+                        }
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame == true) complete()
+                        }
+                    }
+
+                    cont.invokeOnCancellation { handler.post { complete() } }
+                    wv.loadUrl(url)
+                } catch (_: Throwable) {
+                    complete()
+                }
+            }
+        }
+    }
 }

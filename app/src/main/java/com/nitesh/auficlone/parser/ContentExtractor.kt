@@ -103,6 +103,15 @@ object ContentExtractor {
                 if (multiWrapper && (multiWrapper.innerText || '').length > (container ? (container.innerText || '').length * 1.35 : 0)) {
                     container = multiWrapper;
                 }
+                // Detect infinite-scroll multi-chapter pages (e.g. alicesw.com with 第2章, 第3章, Chapter 2 in body)
+                var bodyAllText = (clone.innerText || clone.textContent || '');
+                var multiChMatches = bodyAllText.match(/(^|\n)\s*(第\s*[0-9一二三四五六七八九十百千万两]+\s*[章回节话卷集]|Chapter\s+\d+)/gi);
+                if (multiChMatches && multiChMatches.length >= 2) {
+                    var cLen = container ? (container.innerText || '').length : 0;
+                    if (bodyAllText.length > cLen * 1.25) {
+                        container = clone;
+                    }
+                }
                 // Universal Readability fallback: pick highest text-density div/section on any unknown website
                 if (!container) {
                     var divs = clone.querySelectorAll('div, section');
@@ -135,7 +144,7 @@ object ContentExtractor {
                         if (t.length >= 2) blocks.push(t);
                     });
                 }
-                var pNodes = blocks.length >= 3 ? [] : container.querySelectorAll('p');
+                var pNodes = blocks.length >= 3 ? [] : container.querySelectorAll('h1, h2, h3, h4, p');
                 if (pNodes.length >= 4) {
                     pNodes.forEach(function(n) {
                         var htmlWithNl = (n.innerHTML || '').replace(/<br\s*\/?>/gi, '\n');
@@ -558,6 +567,28 @@ object ContentExtractor {
         }
         if (rest.isNotEmpty()) out.add(rest)
         return out.filter { it.isNotEmpty() }
+    }
+
+
+    /**
+     * Detects Cloudflare / WTR-LAB IP security check or guest registration walls
+     * so error/captcha pages are NEVER saved as fake chapters!
+     */
+    fun isBlockedOrChallengeText(sentences: List<String>): Boolean {
+        if (sentences.isEmpty()) return true
+        val sample = sentences.take(12).joinToString(" ").lowercase(Locale.ROOT)
+        val markers = listOf(
+            "unusual reading activity",
+            "security check required",
+            "complete the challenge below",
+            "complete the security check",
+            "loading security challenge",
+            "ai translation requires registration",
+            "guests can preview ai translation",
+            "verify you are human",
+            "checking if the site connection is secure"
+        )
+        return markers.any { sample.contains(it) }
     }
 
     fun cleanTitle(raw: String): String {
