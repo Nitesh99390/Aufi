@@ -184,9 +184,12 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                 // Stop reading the previous chapter while the new one is being translated
                 ttsManager.pause()
                 displayedSentences = ch.sentences
-                val tr = NovelTranslator.translateSentences(ch.sentences, lang)
+                val tr = try {
+                    NovelTranslator.translateSentences(ch.sentences, lang)
+                } finally {
+                    if (gen == activateGen[0]) isTranslating = false
+                }
                 if (gen != activateGen[0]) return@launch
-                isTranslating = false
                 tr
             } else {
                 isTranslating = false
@@ -511,29 +514,34 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                         currentScreen = if (returnToReaderFromBrowser && chapters.isNotEmpty()) AppScreen.READER else AppScreen.HOME
                         returnToReaderFromBrowser = false
                     },
-                    onExtractChapter = { ch ->
-                        val bookId = LibraryStore.normalizeBookKey(ch.title)
-                        val prev = LibraryStore.findByNormalizedTitle(context, ch.title)
+                    onExtractChapters = { extractedList ->
+                        val firstCh = extractedList.first()
+                        val bookId = LibraryStore.normalizeBookKey(firstCh.title)
+                        val prev = LibraryStore.findByNormalizedTitle(context, firstCh.title)
+                        val resumeCh = (prev?.chapterIndex ?: 0).coerceIn(0, extractedList.lastIndex)
                         val resumeLine = prev?.sentenceIndex ?: 0
                         library = LibraryStore.upsertEntry(
                             context,
                             LibraryEntry(
                                 id = bookId,
-                                title = ch.title,
-                                sourceLabel = ContentExtractor.extractHost(ch.sourceUrl),
-                                sourceUrl = ch.sourceUrl,
+                                title = firstCh.title,
+                                sourceLabel = ContentExtractor.extractHost(firstCh.sourceUrl),
+                                sourceUrl = firstCh.sourceUrl,
                                 localUri = null,
                                 isLocal = false,
-                                chapterIndex = 0,
-                                totalChapters = 1,
+                                chapterIndex = resumeCh,
+                                totalChapters = extractedList.size,
                                 sentenceIndex = resumeLine,
-                                totalSentences = ch.sentences.size
+                                totalSentences = extractedList[resumeCh].sentences.size
                             )
                         )
                         currentScreen = AppScreen.READER
-                        activateChapter(bookId, ch.title, listOf(ch), 0, resumeLine, shouldAutoPlay = true)
                         translatedCache.clear()
-                        startWebPreload(listOf(ch), bookId)
+                        activateChapter(bookId, firstCh.title, extractedList, resumeCh, resumeLine, shouldAutoPlay = true)
+                        if (extractedList.size > 1) {
+                            Toast.makeText(context, "Loaded ${extractedList.size} chapters from page!", Toast.LENGTH_SHORT).show()
+                        }
+                        startWebPreload(extractedList, bookId)
                     }
                 )
 
@@ -628,7 +636,7 @@ fun NovelxplinAufiApp(ttsManager: TtsManager) {
                             val last = chapters.last()
                             val next = last.nextUrl ?: ContentExtractor.inferNextChapterUrl(last.sourceUrl)
                             if (next.isNullOrBlank()) {
-                                Toast.makeText(context, "No next chapter link found on this page", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Infinite-scroll site: tap Web, scroll down to load more chapters, then tap headphones", Toast.LENGTH_LONG).show()
                             } else {
                                 Toast.makeText(context, "Loading next chapters in background...", Toast.LENGTH_SHORT).show()
                                 startWebPreload(chapters, activeBookId)
@@ -1126,7 +1134,7 @@ fun AufiBrowserScreen(
     initialUrl: String,
     translateLang: String,
     onClose: () -> Unit,
-    onExtractChapter: (ExtractedChapter) -> Unit
+    onExtractChapters: (List<ExtractedChapter>) -> Unit
 ) {
     val context = LocalContext.current
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -1226,9 +1234,9 @@ fun AufiBrowserScreen(
             onClick = {
                 webViewRef?.evaluateJavascript(ContentExtractor.EXTRACT_SCRIPT) { result ->
                     val liveUrl = webViewRef?.url ?: currentUrl
-                    val chapter = ContentExtractor.parseJsResult(result, liveUrl)
-                    if (chapter != null) {
-                        onExtractChapter(chapter)
+                    val extracted = ContentExtractor.parseJsResults(result, liveUrl)
+                    if (extracted.isNotEmpty()) {
+                        onExtractChapters(extracted)
                     } else {
                         Toast.makeText(context, "Open a chapter page first to listen", Toast.LENGTH_SHORT).show()
                     }

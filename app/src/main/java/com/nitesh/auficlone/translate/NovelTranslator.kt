@@ -1,6 +1,11 @@
 package com.nitesh.auficlone.translate
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.BufferedReader
@@ -30,7 +35,6 @@ object NovelTranslator {
         LangOption("en", "English", "EN")
     )
 
-    // Cache key: "$targetLang|${sentences.hashCode()}|${sentences.size}"
     private val chapterCache = ConcurrentHashMap<String, List<String>>()
 
     fun badgeFor(code: String): String =
@@ -49,35 +53,43 @@ object NovelTranslator {
         val cacheKey = "$targetLang|${sentences.firstOrNull().orEmpty().take(40)}|${sentences.size}|${sentences.hashCode()}"
         chapterCache[cacheKey]?.let { return@withContext it }
 
-        val fail = Failure()
-        val output = ArrayList<String>(sentences.size)
-        val batch = ArrayList<String>()
-        var batchChars = 0
-
-        suspend fun flushBatch() {
-            if (batch.isEmpty()) return
-            val translated = translateBatch(batch, targetLang, fail)
-            output.addAll(translated)
-            batch.clear()
-            batchChars = 0
-        }
-
+        val batches = ArrayList<List<String>>()
+        val current = ArrayList<String>()
+        var currentChars = 0
         for (s in sentences) {
-            if (batchChars + s.length > 1500 && batch.isNotEmpty()) {
-                flushBatch()
+            // Keep batches compact (~850 chars / max 18 lines) so CJK & Hindi translate fast & reliably via POST
+            if ((currentChars + s.length > 850 || current.size >= 18) && current.isNotEmpty()) {
+                batches.add(current.toList())
+                current.clear()
+                currentChars = 0
             }
-            batch.add(s)
-            batchChars += s.length + 6
+            current.add(s)
+            currentChars += s.length + 4
         }
-        flushBatch()
+        if (current.isNotEmpty()) batches.add(current.toList())
+
+        val fail = Failure()
+        val gate = Semaphore(3)
+        val translatedBatches = coroutineScope {
+            batches.map { b ->
+                async(Dispatchers.IO) {
+                    gate.withPermit {
+                        translateBatch(b, targetLang, fail)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val output = ArrayList<String>(sentences.size)
+        for (tb in translatedBatches) output.addAll(tb)
 
         val finalResult = if (output.size == sentences.size) output else sentences
-        // Only cache real translations; a failed/rate-limited attempt must be retried next time
-        if (!fail.failed && output.size == sentences.size) chapterCache[cacheKey] = finalResult
+        if (!fail.failed && output.size == sentences.size) {
+            chapterCache[cacheKey] = finalResult
+        }
         finalResult
     }
 
-    // Set when any request failed (rate limit, offline...) so we never cache untranslated text as "translated"
     private class Failure { @Volatile var failed = false }
 
     private fun translateBatch(lines: List<String>, targetLang: String, fail: Failure): List<String> {
@@ -90,42 +102,49 @@ object NovelTranslator {
         if (split.size == lines.size) {
             return split
         }
-        // Fallback: translate individually if line count drifted (skip when the service is failing anyway)
         if (fail.failed) return lines
         return lines.map { translateSingle(it, targetLang, fail) }
     }
 
     private fun translateSingle(text: String, targetLang: String, fail: Failure): String {
         if (text.isBlank()) return text
-        var conn: HttpURLConnection? = null
-        return try {
-            val encoded = URLEncoder.encode(text, "UTF-8")
-            val endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t&q=$encoded"
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
+        // POST avoids HTTP 414 Request-URI Too Long on Chinese/CJK text (where each char expands 9x in URL encoding!)
+        val endpoint = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t"
+        val bodyBytes = ("q=" + URLEncoder.encode(text, "UTF-8")).toByteArray(Charsets.UTF_8)
+
+        for (attempt in 0..1) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 9_000
+                    readTimeout = 12_000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                    setRequestProperty("Content-Length", bodyBytes.size.toString())
+                }
+                conn.outputStream.use { it.write(bodyBytes) }
+                if (conn.responseCode in 200..299) {
+                    val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                    val outer = JSONArray(raw)
+                    val segments = outer.optJSONArray(0) ?: return text
+                    val sb = StringBuilder()
+                    for (i in 0 until segments.length()) {
+                        val seg = segments.optJSONArray(i)
+                        val part = seg?.optString(0)
+                        if (!part.isNullOrEmpty()) sb.append(part)
+                    }
+                    return sb.toString().ifBlank { text }
+                }
+            } catch (_: Throwable) {
+                // Retry once on transient network blip
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
             }
-            if (conn.responseCode !in 200..299) {
-                fail.failed = true
-                return text
-            }
-            val raw = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
-            val outer = JSONArray(raw)
-            val segments = outer.optJSONArray(0) ?: return text
-            val sb = StringBuilder()
-            for (i in 0 until segments.length()) {
-                val seg = segments.optJSONArray(i)
-                val part = seg?.optString(0)
-                if (!part.isNullOrEmpty()) sb.append(part)
-            }
-            sb.toString().ifBlank { text }
-        } catch (_: Throwable) {
-            fail.failed = true
-            text
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+            if (attempt == 0) try { Thread.sleep(350) } catch (_: Throwable) {}
         }
+        fail.failed = true
+        return text
     }
 }

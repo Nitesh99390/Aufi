@@ -74,18 +74,34 @@ object ContentExtractor {
                 ];
                 var container = null;
                 var bestScore = 0;
+                var multiWrapper = null;
                 for (var s = 0; s < preferredSelectors.length; s++) {
                     var cands = clone.querySelectorAll(preferredSelectors[s]);
+                    var validCands = [];
                     for (var k = 0; k < cands.length; k++) {
                         var cand = cands[k];
                         var txtLen = (cand.innerText || '').trim().length;
                         var pCount = cand.querySelectorAll('p').length;
                         var score = txtLen + pCount * 80;
-                        if (txtLen > 200 && score > bestScore) {
-                            bestScore = score;
-                            container = cand;
+                        if (txtLen > 200) {
+                            validCands.push(cand);
+                            if (score > bestScore) {
+                                bestScore = score;
+                                container = cand;
+                            }
                         }
                     }
+                    // Infinite-scroll novel pages (e.g. alicesw.com) append multiple chapter containers in one DOM!
+                    if (validCands.length >= 2 && !multiWrapper) {
+                        var wrap = document.createElement('div');
+                        for (var m = 0; m < validCands.length; m++) {
+                            wrap.appendChild(validCands[m].cloneNode(true));
+                        }
+                        multiWrapper = wrap;
+                    }
+                }
+                if (multiWrapper && (multiWrapper.innerText || '').length > (container ? (container.innerText || '').length * 1.35 : 0)) {
+                    container = multiWrapper;
                 }
                 // Universal Readability fallback: pick highest text-density div/section on any unknown website
                 if (!container) {
@@ -203,6 +219,65 @@ object ContentExtractor {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private val MULTI_CHAPTER_HEADING = Regex("^\\s*(第\\s*[0-9一二三四五六七八九十百千万两]+\\s*[章回节话卷集].*|Chapter\\s+\\d+.*|Ch\\.?\\s*\\d+.*|अध्याय\\s+\\d+.*)$", RegexOption.IGNORE_CASE)
+
+    /**
+     * Splits infinite-scroll multi-chapter pages (e.g. alicesw.com with 第2章, 第3章, 第4章 in one DOM)
+     * into individual ExtractedChapter entries so Chapter List, TTS, and Translation all work seamlessly!
+     */
+    fun parseJsResults(rawResult: String?, currentUrl: String?): List<ExtractedChapter> {
+        val single = parseJsResult(rawResult, currentUrl, 1) ?: return emptyList()
+        val lines = single.sentences
+        val headingIndices = ArrayList<Int>()
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (line.length <= 65 && MULTI_CHAPTER_HEADING.matches(line)) {
+                // Avoid splitting two adjacent heading lines
+                if (headingIndices.isEmpty() || i - headingIndices.last() >= 5) {
+                    headingIndices.add(i)
+                }
+            }
+        }
+        if (headingIndices.size < 2 && (headingIndices.isEmpty() || headingIndices[0] < 8)) {
+            return listOf(single)
+        }
+
+        val out = ArrayList<ExtractedChapter>()
+        // Capture Chapter 1 text before the first detected 第2章 heading if present
+        if (headingIndices.first() >= 5) {
+            val firstSlice = lines.subList(0, headingIndices.first())
+            out.add(
+                ExtractedChapter(
+                    title = single.title,
+                    sentences = firstSlice,
+                    nextUrl = null,
+                    prevUrl = single.prevUrl,
+                    sourceUrl = currentUrl,
+                    chapterNumber = 1
+                )
+            )
+        }
+        for (hIdx in headingIndices.indices) {
+            val start = headingIndices[hIdx]
+            val end = if (hIdx + 1 < headingIndices.size) headingIndices[hIdx + 1] else lines.size
+            if (end - start < 3) continue
+            val chTitle = cleanTitle(lines[start])
+            val chSentences = lines.subList(start, end)
+            val isLast = hIdx == headingIndices.lastIndex
+            out.add(
+                ExtractedChapter(
+                    title = chTitle,
+                    sentences = chSentences,
+                    nextUrl = if (isLast) single.nextUrl else null,
+                    prevUrl = if (out.isEmpty()) single.prevUrl else null,
+                    sourceUrl = currentUrl,
+                    chapterNumber = out.size + 1
+                )
+            )
+        }
+        return if (out.isNotEmpty()) out else listOf(single)
     }
 
     /**
